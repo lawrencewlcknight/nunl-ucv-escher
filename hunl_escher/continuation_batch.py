@@ -108,7 +108,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--workspace', type=Path, required=True)
     parser.add_argument('--output-uri', required=True)
-    parser.add_argument('--baseline-hours', type=int, choices=(56, 80, 104, 128, 152, 176, 200, 224), default=56)
+    parser.add_argument('--baseline-hours', type=int, choices=(56, 80, 104, 128, 152, 176, 200, 224, 296), default=56)
     parser.add_argument('--additional-hours', type=int, choices=(24, 72), default=24)
     args = vars(parser.parse_args())
     def terminate(signum, frame):

@@ -9,13 +9,16 @@ from hunl_escher.continuation_sources import source_profile, validate_source_met
 def metadata(hours=80):
     p = source_profile(hours)
     iteration, label = p["iteration"], f"P{hours}"
+    source_duration = 72 if hours == 296 else 24
     state = f"state_{iteration:06d}"
     marker = dict(sha256=p['policy_sha256'], outer_iteration=iteration, recovery=state,
         metrics=dict(policy_validation=dict(group_sampling='objective_mass',
                                            policy_sampling_seed=[20261115, iteration])))
     return {
         'continuation.json': dict(status='TRAINING_COMPLETE', final_recovery_verified=True,
-                                 labels=[f'P{hours-24+6*i}' for i in range(5)], checkpoints={label: marker}),
+                                 baseline_hours=hours-source_duration, additional_hours=source_duration,
+                                 labels=[f'P{hours-source_duration+6*i}' for i in range(source_duration//6+1)],
+                                 checkpoints={label: marker}),
         f'{label}.json': marker,
         'training/latest.json': dict(state=state, iteration=iteration),
         'training/manifest.json': dict(source_fingerprint=p['fingerprint'], workers=8, threads=8,
@@ -27,7 +30,7 @@ def metadata(hours=80):
     }
 
 
-@pytest.mark.parametrize('hours', [80, 104, 128, 152, 176, 200, 224])
+@pytest.mark.parametrize('hours', [80, 104, 128, 152, 176, 200, 224, 296])
 @pytest.mark.parametrize('file,field,value', [
     ('training/latest.json', 'state', 'state_004159'),
     ('training/latest.json', 'iteration', 4159),
@@ -50,7 +53,7 @@ def test_rejects_incompatible_baseline(file, field, value, hours):
         validate_source_metadata(data.__getitem__, hours)
 
 
-@pytest.mark.parametrize('hours', [80, 104, 128, 152, 176, 200, 224])
+@pytest.mark.parametrize('hours', [80, 104, 128, 152, 176, 200, 224, 296])
 @pytest.mark.parametrize('damage', [None, 'archive', 'trainer', 'sampler'])
 def test_archived_preparation_verifies_without_migration(tmp_path, monkeypatch, damage, hours):
     from hunl_escher import continuation_batch as worker

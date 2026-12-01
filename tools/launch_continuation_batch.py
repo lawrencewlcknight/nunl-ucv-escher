@@ -107,7 +107,7 @@ def main():
     parser.add_argument('--region', default='europe-west1')
     parser.add_argument('--bucket', default='gs://clever-overview-399515-fhp-escher-results/hunl')
     parser.add_argument('--service-account', default='fhp-escher-runner@clever-overview-399515.iam.gserviceaccount.com')
-    parser.add_argument('--baseline-hours', type=int, choices=(56, 80, 104, 128, 152, 176, 200, 224), default=56)
+    parser.add_argument('--baseline-hours', type=int, choices=(56, 80, 104, 128, 152, 176, 200, 224, 296), default=56)
     parser.add_argument('--additional-hours', type=int, choices=(24, 72), default=24)
     parser.add_argument('--execute', action='store_true')
     args = vars(parser.parse_args()); execute = args.pop('execute')

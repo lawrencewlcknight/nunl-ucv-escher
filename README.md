@@ -277,3 +277,13 @@ The larger secondary family uses 99.667% intervals. Resources remain
 `c4-highmem-16` with eight collection workers/eight Torch threads; limits are
 90 hours for training orchestration, 12 hours for evaluation and 104 hours for the
 Batch task. No external benchmark or chat automation is involved.
+
+
+### Continue HUNL P296 to P368 on Google Batch
+
+The [next 72-hour continuation](docs/P296_PLUS72_BATCH.md) resumes verified P296
+at iteration 14065 with the same corrected archived trainer and full learning
+state. It exports P302/P308/P314/P320/P326/P332/P338/P344/P350/P356/P362/P368,
+then runs P368 vs P296 and all twelve adjacent comparisons. VM resources,
+checkpoint cadence and evaluation design match the P224-to-P296 experiment.
+No external benchmark or chat automation is included.
