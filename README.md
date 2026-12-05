@@ -18,6 +18,11 @@ includes private-information tests, paired head-to-head evaluation and a bounded
 Google Batch launcher. The neural adaptation and its differences from the
 published Modicum agent are documented; improvement remains an empirical question.
 
+The separate [P368 both-player continuation comparison](docs/p368_bilateral_search_comparison.md)
+tests revised search against the unchanged P368 blueprint. Both players receive
+hidden continuation choices at the depth boundary, with the original multiplier
+and computation budget retained. It has its own Batch job and results prefix.
+
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.
 A versioned Python adapter supplies exact chip amounts, public history and

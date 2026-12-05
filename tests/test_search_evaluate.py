@@ -239,6 +239,47 @@ def test_pilot_excluded_plan_saved_before_confirmation_and_matched_identity(tmp_
         "confirmatory.json", "pilot.jsonl", "confirmatory.jsonl"}
 
 
+@pytest.mark.parametrize("mode", ["opponent", "both"])
+def test_report_identifies_continuation_game_without_changing_baseline(tmp_path, mode):
+    output, clock = tmp_path / "evaluation", FakeClock()
+    runner = FakeRunner(output, clock)
+    identity = dict(checkpoint="frozen-P368.pkl", sha256="abcdef")
+    report = evaluate_with_runner(runner, output, identity=identity,
+        config={"continuation_players": mode}, pilot_groups=2, minimum=2,
+        maximum=2, max_seconds=10, clock=clock)
+    design = json.loads((output / "design.json").read_text())
+    saved_report = json.loads((output / "report.json").read_text())
+    assert design["arms"]["search"] == design["arms"]["no_search"] == identity
+    assert report["comparison"] == design["comparison"] == saved_report["comparison"]
+    assert report["comparison"]["continuation_players"] == mode
+    assert report["comparison"]["continuation_bias_multiplier"] == 10
+    assert report["comparison"]["baseline_arm"] == "same_frozen_blueprint_without_search"
+    assert report["search_config"]["continuation_players"] == mode
+    assert report["comparison"]["continuation_choice_visibility"] == (
+        "simultaneous_hidden" if mode == "both" else "opponent_only")
+    assert report["status"] == "COMPLETE" and report["completed_hands"] == 4
+
+
+def test_invalid_continuation_mode_rejected_before_runner_or_artifacts(tmp_path):
+    output, clock = tmp_path / "evaluation", FakeClock()
+    runner = FakeRunner(output, clock)
+    with pytest.raises(ValueError, match="continuation_players"):
+        evaluate_with_runner(runner, output, identity={},
+            config={"continuation_players": "public_choices"}, clock=clock)
+    assert not output.exists() and not runner.calls
+
+
+def test_real_search_factory_passes_both_mode_and_per_leg_seed():
+    from hunl_escher.game import load_hunl_game
+    from hunl_escher.search_evaluate import _search_factory
+    blueprint = Blueprint()
+    search = _search_factory(load_hunl_game(), blueprint,
+        {"continuation_players": "both", "seed": 123}, 456)
+    assert search.config.continuation_players == "both"
+    assert search.config.seed == 456
+    assert search.blueprint is blueprint
+
+
 def test_incomplete_confirmation_reports_partial_but_ci_uses_only_whole_groups(tmp_path):
     output, clock = tmp_path / "evaluation", FakeClock()
     partial = dict(group_id=2, phase="confirmatory", complete=False, legs_bb=[9999.])

@@ -29,11 +29,13 @@ def launcher():
 
 
 @pytest.mark.parametrize("hours", [8, 24])
-def test_offline_bounded_bundle_and_immutable_source(tmp_path, monkeypatch, hours):
+@pytest.mark.parametrize("continuation_players", ["opponent", "both"])
+def test_offline_bounded_bundle_and_immutable_source(tmp_path, monkeypatch, hours, continuation_players):
     mod = launcher()
     monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: pytest.fail("Preparation must be offline"))
     output = tmp_path / "bundle"
-    plan = mod.build_bundle(output, run_name="hunl-p368-search-test", max_hours=hours)
+    plan = mod.build_bundle(output, run_name="hunl-p368-search-test", max_hours=hours,
+                            continuation_players=continuation_players)
     job = json.loads((output / "job.json").read_text())
     task = job["taskGroups"][0]["taskSpec"]
     assert task["maxRunDuration"] == f"{hours * 3600}s"
@@ -42,6 +44,11 @@ def test_offline_bounded_bundle_and_immutable_source(tmp_path, monkeypatch, hour
     assert job["allocationPolicy"]["instances"][0]["policy"]["machineType"] == "c4-standard-16"
     assert plan["evaluation_max_hours"] == hours - 2
     assert plan["workers"] == 16 and plan["torch_threads"] == 1
+    assert plan["search_config"]["continuation_players"] == continuation_players
+    expected_experiment = mod.BILATERAL_EXPERIMENT if continuation_players == "both" else mod.EXPERIMENT
+    assert plan["experiment"] == expected_experiment
+    assert job["labels"]["purpose"] == ("hunl-p368-bilateral-search" if continuation_players == "both"
+                                         else "hunl-p368-search-comparison")
     assert plan["evaluation_design"] == dict(pilot_groups=16, minimum=1000, maximum=20000,
         effect_bb100=2.0, alpha=.05, power=.8, seed=582019)
     script = (output / "run.sh").read_text()
@@ -64,6 +71,69 @@ def test_shell_script_and_config_roundtrip(tmp_path):
     plan = mod.build_bundle(tmp_path / "bundle", run_name="hunl-p368-search-test", config=config)
     assert mod.configuration(plan["search_config"]) == plan["search_config"]
     subprocess.run(["bash", "-n", str(tmp_path / "bundle/run.sh")], check=True)
+
+
+def test_bilateral_config_and_explicit_option_must_agree(tmp_path):
+    mod = launcher()
+    plan = mod.build_bundle(tmp_path / "both", run_name="hunl-p368-bilateral-test",
+                            config={"continuation_players": "both"}, continuation_players="both")
+    assert plan["experiment"] == mod.BILATERAL_EXPERIMENT
+    assert '\\"continuation_players\\":\\"both\\"' not in (tmp_path / "both/run.sh").read_text()
+    assert '"continuation_players":"both"' in (tmp_path / "both/run.sh").read_text()
+    with pytest.raises(ValueError, match="conflicts"):
+        mod.build_bundle(tmp_path / "conflict", run_name="hunl-p368-search-test",
+                         config={"continuation_players": "opponent"}, continuation_players="both")
+    assert not (tmp_path / "conflict").exists()
+
+
+def test_bilateral_identity_cannot_disagree_with_mode(tmp_path):
+    mod = launcher()
+    plan = mod.build_bundle(tmp_path / "bundle", run_name="hunl-p368-bilateral-test",
+                            continuation_players="both")
+    plan["experiment"] = mod.EXPERIMENT
+    with pytest.raises(ValueError, match="pinned search comparison"):
+        mod.validate_plan(plan)
+    plan["experiment"] = mod.BILATERAL_EXPERIMENT
+    del plan["search_config"]["continuation_players"]
+    with pytest.raises(ValueError, match="complete validated"):
+        mod.validate_plan(plan)
+
+
+def test_legacy_plan_reconstructs_original_prepared_job_bytes(tmp_path):
+    mod = launcher()
+    plan = mod.build_bundle(tmp_path / "bundle", run_name="hunl-p368-search-20261205")
+    del plan["search_config"]["continuation_players"]
+    plan["source_sha256"] = "47d78b3d63526d13294e0c34d3f4dc5b64af85e22ec1fd00dd092f19ac373793"
+    job, script = mod.make_job(plan)
+    # Recorded SHA-256 of the already-prepared 2026-12-05 opponent-only job.
+    original = "cc1dabc3dbbf01cfaecb0113c1a02e9d1ccc176e050be0d53fae486f300ba673"
+    assert mod.hashlib.sha256((json.dumps(job, indent=2) + "\n").encode()).hexdigest() == original
+    assert "continuation_players" not in script
+    del plan["search_config"]["rollouts"]
+    with pytest.raises(ValueError, match="complete validated"):
+        mod.validate_plan(plan)
+
+
+def test_legacy_prepared_bundle_can_be_submitted_without_rewriting(tmp_path, monkeypatch):
+    mod = launcher()
+    output = tmp_path / "bundle"
+    plan = mod.build_bundle(output, run_name="hunl-p368-search-test")
+    del plan["search_config"]["continuation_players"]
+    job, script = mod.make_job(plan)
+    (output / "job.json").write_text(json.dumps(job, indent=2) + "\n")
+    (output / "run.sh").write_text(script)
+    plan["job_sha256"] = mod.digest(output / "job.json")
+    (output / "launch.json").write_text(json.dumps(plan, indent=2) + "\n")
+    before = {name: (output / name).read_bytes() for name in ("launch.json", "job.json", "run.sh", "source.tar.gz")}
+    monkeypatch.setattr(mod, "verify_remote_manifest", lambda plan: None)
+    calls = []
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(stdout="[]")
+    monkeypatch.setattr(mod.subprocess, "run", run)
+    mod.submit_prepared(output)
+    assert calls[-1][1:4] == ["batch", "jobs", "submit"]
+    assert all((output / name).read_bytes() == content for name, content in before.items())
 
 
 @pytest.mark.parametrize("hours", [-1, 0, 7, 9, 25, 48])
@@ -244,7 +314,8 @@ def test_setup_consumes_task_budget_before_evaluation(tmp_path, monkeypatch):
     assert result["status"] == "INCOMPLETE_SETUP_TIME_LIMIT"
 
 
-def test_worker_passes_frozen_design_and_reduces_budget_after_slow_setup(tmp_path, monkeypatch):
+@pytest.mark.parametrize("continuation_players", ["opponent", "both"])
+def test_worker_passes_frozen_design_and_reduces_budget_after_slow_setup(tmp_path, monkeypatch, continuation_players):
     from hunl_escher import search_evaluate
     from hunl_escher.modicum import ModicumConfig
     @contextmanager
@@ -265,10 +336,13 @@ def test_worker_passes_frozen_design_and_reduces_budget_after_slow_setup(tmp_pat
         assert kwargs["max_seconds"] == 21 * 3600 - cloud.PUBLICATION_RESERVE_SECONDS
         assert kwargs["source_metadata"] == metadata
         assert isinstance(kwargs["config"], ModicumConfig)
+        assert kwargs["config"].continuation_players == continuation_players
         for key, value in cloud.EVALUATION_DESIGN.items():
             assert kwargs[key] == value
         return dict(status="COMPLETE", inference_label="COMPLETE_POWER_LIMITED")
     monkeypatch.setattr(search_evaluate, "run_evaluation", evaluate)
-    result = cloud.run_worker(tmp_path / "worker", "gs://test/source", "gs://test/output", {})
+    result = cloud.run_worker(tmp_path / "worker", "gs://test/source", "gs://test/output",
+                              {"continuation_players": continuation_players})
     assert result["status"] == "COMPLETE"
     assert result["evaluation"]["inference_label"] == "COMPLETE_POWER_LIMITED"
+    assert result["comparison"]["continuation_players"] == continuation_players

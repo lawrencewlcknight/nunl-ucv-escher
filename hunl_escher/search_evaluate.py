@@ -32,6 +32,24 @@ def _config_dict(config):
     return asdict(config) if is_dataclass(config) else dict(config or {})
 
 
+def comparison_description(config):
+    """Identify the modeled continuation game separately from the real opponent."""
+    players = _config_dict(config).get("continuation_players", "opponent")
+    if players not in ("opponent", "both"):
+        raise ValueError("Unknown continuation_players")
+    return dict(
+        search_variant=("both_player_continuations" if players == "both"
+                        else "opponent_only_continuations"),
+        continuation_players=players,
+        continuation_bias_multiplier=10,
+        continuation_choice_visibility=("simultaneous_hidden" if players == "both"
+                                        else "opponent_only"),
+        search_arm="frozen_blueprint_with_depth_limited_search",
+        baseline_arm="same_frozen_blueprint_without_search",
+        interpretation="Continuation choices are inside the search model; the actual baseline opponent never searches.",
+    )
+
+
 def _add_counts(target, source):
     """Aggregate policy counters, including nested fallback-reason counts."""
     for key, value in source.items():
@@ -341,12 +359,14 @@ def evaluate_with_runner(runner, output, *, identity, config=None, seed=582019,
     """
     _validate_limits(workers, pilot_groups, minimum, maximum, max_seconds,
                      effect_bb100, alpha, power, seed)
+    comparison = comparison_description(config)
     started = clock() if started is None else started
     deadline = started + max_seconds
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     design = dict(arms={"search": identity, "no_search": identity},
         matched_blueprint=True, frozen_blueprint=True, source_metadata=source_metadata,
+        comparison=comparison,
         search_config=_config_dict(config), seed=seed, workers=workers,
         pilot_groups=pilot_groups, minimum=minimum, maximum=maximum,
         max_seconds=max_seconds, effect_bb100=effect_bb100, alpha=alpha, power=power,
@@ -371,6 +391,7 @@ def evaluate_with_runner(runner, output, *, identity, config=None, seed=582019,
     report = dict(status="INCOMPLETE_PILOT", plan=None, result=None,
                   completed_groups=0, completed_hands=0, pilot_excluded=True,
                   identity=identity, matched_blueprint=True, source_metadata=source_metadata,
+                  comparison=comparison, search_config=_config_dict(config),
                   missing_groups=None, partial_groups=[], missing_partial_groups=0)
     main = []
     try:

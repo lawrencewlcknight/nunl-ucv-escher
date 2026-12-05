@@ -8,7 +8,7 @@ docs/p368_search_comparison.md for the experimental contract and differences.
 
 The live policy boundary is DecisionView: no sampled world can be constructed
 from the live opponent's private cards. Sampled worlds share information sets;
-the opponent's continuation choice cannot depend on the searcher's cards.
+neither player's continuation choice can depend on the other's cards or choice.
 """
 from __future__ import annotations
 
@@ -44,6 +44,7 @@ class ModicumConfig:
     minimum_root_visits: int = 16
     max_nodes_per_iteration: int = 100000
     policy_cache_size: int = 50000
+    continuation_players: str = "opponent"
 
     def __post_init__(self):
         for name in ("iterations", "public_depth", "rollouts", "minimum_root_visits",
@@ -61,6 +62,8 @@ class ModicumConfig:
             raise ValueError("observed_action_focus must leave target action support")
         if not 0 < self.range_floor < 1:
             raise ValueError("range_floor must be strictly between zero and one")
+        if self.continuation_players not in ("opponent", "both"):
+            raise ValueError("continuation_players must be 'opponent' or 'both'")
 
 
 def information_key(view: DecisionView) -> str:
@@ -69,12 +72,14 @@ def information_key(view: DecisionView) -> str:
                  view.public_history))
 
 
-def continuation_key(state, opponent: int) -> str:
+def continuation_key(state, player: int) -> str:
     # Cutoffs can occur immediately before board chance. Never reveal the
     # following street's cards in this choice. _cards here belongs to an
     # internally sampled world, not the live game.
-    return repr(("continuation", opponent,
-                 tuple(sorted(state._cards[2 * opponent:2 * opponent + 2])),
+    # This intentionally contains no continuation choices. In the both-player
+    # gadget player 1 acts after player 0, without observing player 0's choice.
+    return repr(("continuation", player,
+                 tuple(sorted(state._cards[2 * player:2 * player + 2])),
                  state._cards[4:], state._public_history))
 
 
@@ -315,6 +320,16 @@ class SearchContext:
             raise SearchBudgetExpired()
 
     def rollout_value(self, state, choice):
+        # An integer is the original opponent-only contract. A pair assigns a
+        # continuation to each physical seat, independent of the searcher seat.
+        if isinstance(choice, tuple):
+            if len(choice) != 2 or any(type(c) is not int or c not in range(4) for c in choice):
+                raise ValueError("Expected one valid continuation per player")
+            choices = choice
+        else:
+            if type(choice) is not int or choice not in range(4):
+                raise ValueError("Unknown continuation")
+            choices = (0, choice) if self.hero == 0 else (choice, 0)
         values = np.zeros(2)
         for _ in range(self.config.rollouts):
             self.check_budget()
@@ -327,8 +342,9 @@ class SearchContext:
                 else:
                     view = current.decision_view()
                     probabilities = self.oracle.probabilities(view)
-                    if view.actor != self.hero:
-                        probabilities = biased_continuation(probabilities, view.native_actions, choice)
+                    if view.actor != self.hero or isinstance(choice, tuple):
+                        probabilities = biased_continuation(probabilities, view.native_actions,
+                                                             choices[view.actor])
                     current.apply_action(draw(self.rng, probabilities))
             values += np.asarray(current.returns(), dtype=float) / 100
             self.rollout_count += 1
@@ -336,9 +352,16 @@ class SearchContext:
 
 
 class SearchState:
-    """A stochastic leaf estimator attached to a shared opponent information set."""
-    def __init__(self, state, context, depth=0, value=None):
+    """Depth-limited game with hidden continuation choices at its boundary.
+
+    In both-player mode a simultaneous choice is represented sequentially:
+    physical player 0 chooses first, then player 1 chooses without observing
+    that action. Neither choice changes the public poker state. The existing
+    information keys reveal only the acting player's cards and public history.
+    """
+    def __init__(self, state, context, depth=0, value=None, continuation_choices=()):
         self.state, self.context, self.depth, self.value = state, context, depth, value
+        self.continuation_choices = continuation_choices
 
     def is_terminal(self):
         return self.value is not None or self.state.is_terminal()
@@ -362,7 +385,11 @@ class SearchState:
     def current_player(self):
         if self.is_terminal():
             return -2
-        return 1 - self.context.hero if self._cutoff() else self.state.current_player()
+        if self._cutoff():
+            return (len(self.continuation_choices)
+                    if self.context.config.continuation_players == "both"
+                    else 1 - self.context.hero)
+        return self.state.current_player()
 
     def legal_actions(self):
         return tuple(range(4)) if self._cutoff() else self.state.legal_actions()
@@ -383,6 +410,15 @@ class SearchState:
     def child(self, action):
         self.context.check_budget()
         if self._cutoff():
+            if action not in range(4):
+                raise ValueError("Unknown continuation")
+            if self.context.config.continuation_players == "both":
+                choices = (*self.continuation_choices, action)
+                if len(choices) == 1:
+                    return SearchState(self.state, self.context, self.depth,
+                                       continuation_choices=choices)
+                return SearchState(self.state, self.context, self.depth,
+                                   self.context.rollout_value(self.state, choices))
             return SearchState(self.state, self.context, self.depth,
                                self.context.rollout_value(self.state, action))
         chance = self.state.is_chance_node()

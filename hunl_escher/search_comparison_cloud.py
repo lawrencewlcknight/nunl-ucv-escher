@@ -168,9 +168,10 @@ def run_worker(workspace, source_uri, output_uri, config, *, workers=16,
         else:
             import torch
             from .modicum import ModicumConfig
-            from .search_evaluate import run_evaluation
+            from .search_evaluate import comparison_description, run_evaluation
             torch.set_num_threads(1)
             parsed_config = config if isinstance(config, ModicumConfig) else ModicumConfig(**config)
+            status["comparison"] = comparison_description(parsed_config)
             stage("EVALUATING")
             report = run_evaluation(checkpoint, output / "evaluation", config=parsed_config,
                 workers=workers, max_seconds=remaining, source_metadata=metadata, **EVALUATION_DESIGN)

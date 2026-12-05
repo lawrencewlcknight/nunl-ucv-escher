@@ -16,22 +16,40 @@ from batch_runtime import bootstrap, job_spec
 from launch_learning_check import source_archive
 
 EXPERIMENT = "hunl_p368_search_comparison_v1"
+BILATERAL_EXPERIMENT = "hunl_p368_bilateral_search_comparison_v1"
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def configuration(value=None):
+def configuration(value=None, continuation_players=None):
     from hunl_escher.modicum import ModicumConfig
     if isinstance(value, ModicumConfig):
-        return asdict(value)
-    return asdict(ModicumConfig(**(value or {})))
+        value = asdict(value)
+    value = dict(value or {})
+    if continuation_players is not None:
+        if "continuation_players" in value and value["continuation_players"] != continuation_players:
+            raise ValueError("--continuation-players conflicts with the search configuration")
+        value["continuation_players"] = continuation_players
+    return asdict(ModicumConfig(**value))
 
 
 def validate_plan(plan):
     profile = benchmark_profile(368)
-    required = dict(experiment=EXPERIMENT, policy_hours=368, source_uri=profile["uri"],
+    stored_config = plan.get("search_config")
+    if not isinstance(stored_config, dict):
+        raise ValueError("Search configuration must be a complete validated ModicumConfig")
+    expanded_config = configuration(stored_config)
+    bilateral = expanded_config["continuation_players"] == "both"
+    # Published v1 bundles predate this field. Preserve their original command
+    # bytes when reconstructing the bounded job, while validating every old field.
+    if "continuation_players" not in stored_config and plan.get("experiment") == EXPERIMENT:
+        expanded_config.pop("continuation_players")
+    if expanded_config != stored_config:
+        raise ValueError("Search configuration must contain the complete validated ModicumConfig")
+    required = dict(experiment=BILATERAL_EXPERIMENT if bilateral else EXPERIMENT,
+        policy_hours=368, source_uri=profile["uri"],
         expected_manifest_sha256=profile["manifest_sha256"], expected_policy_sha256=profile["policy_sha256"],
         machine="c4-standard-16", memory_mib=60000, workers=16, torch_threads=1,
         disk_gb=50, max_retry_count=0, publication_interval_seconds=120,
@@ -51,8 +69,6 @@ def validate_plan(plan):
             or uri == profile["uri"] or uri.startswith(profile["uri"] + "/")
             or profile["uri"].startswith(uri + "/")):
         raise ValueError("Use a separate valid Cloud Storage prefix matching the job name")
-    if configuration(plan.get("search_config")) != plan.get("search_config"):
-        raise ValueError("Search configuration must contain the complete validated ModicumConfig")
     if not re.fullmatch(r"[a-f0-9]{64}", plan.get("source_sha256", "")):
         raise ValueError("Source archive SHA-256 is required")
 
@@ -69,7 +85,8 @@ def make_job(plan):
               + bootstrap(worker, plan["uri"], plan["source_sha256"], parallel=False))
     job = job_spec(script, plan["service_account"], boot_disk_gb=plan["disk_gb"],
         max_run_seconds=plan["task_max_hours"] * 3600,
-        labels={"purpose": "hunl-p368-search-comparison"})
+        labels={"purpose": "hunl-p368-bilateral-search" if plan["experiment"] == BILATERAL_EXPERIMENT
+                else "hunl-p368-search-comparison"})
     task = job["taskGroups"][0]["taskSpec"]
     task["computeResource"]["memoryMib"] = 60000
     job["allocationPolicy"]["instances"][0]["policy"]["machineType"] = "c4-standard-16"
@@ -89,21 +106,26 @@ def submission_commands(directory, plan):
     return commands
 
 
-def build_bundle(output, *, run_name, max_hours=24, config=None,
+def build_bundle(output, *, run_name, max_hours=24, config=None, continuation_players=None,
                  project="clever-overview-399515", region="europe-west1",
                  bucket="gs://clever-overview-399515-fhp-escher-results/hunl",
                  service_account="fhp-escher-runner@clever-overview-399515.iam.gserviceaccount.com"):
     profile = benchmark_profile(368)
-    plan = dict(experiment=EXPERIMENT, policy_hours=368, source_uri=profile["uri"],
+    search_config = configuration(config, continuation_players)
+    bilateral = search_config["continuation_players"] == "both"
+    plan = dict(experiment=BILATERAL_EXPERIMENT if bilateral else EXPERIMENT,
+        policy_hours=368, source_uri=profile["uri"],
         expected_manifest_sha256=profile["manifest_sha256"], expected_policy_sha256=profile["policy_sha256"],
         machine="c4-standard-16", memory_mib=60000, workers=16, torch_threads=1,
         disk_gb=50, max_retry_count=0, publication_interval_seconds=120,
         task_max_hours=max_hours, evaluation_max_hours=max_hours - 2,
-        evaluation_design=dict(EVALUATION_DESIGN), search_config=configuration(config),
+        evaluation_design=dict(EVALUATION_DESIGN), search_config=search_config,
         project=project, region=region, service_account=service_account, job_name=run_name,
         uri=bucket.rstrip("/") + "/" + run_name, source_sha256="0" * 64,
         download_files=list(DOWNLOAD_FILES),
-        interpretation="Paper-derived neural rollout search; not an exact Modicum reproduction. Improvement is an empirical question.",
+        interpretation=("Both-player continuation search versus the unchanged P368 blueprint. "
+                        if bilateral else "Opponent-only continuation search versus the unchanged P368 blueprint. ")
+            + "Paper-derived neural rollout search; not an exact Modicum or Pluribus reproduction. Improvement is an empirical question.",
         cleanup="Batch releases worker resources. Reports persist in Cloud Storage; no automatic task reruns.")
     validate_plan(plan)
     output = Path(output).resolve()
@@ -154,6 +176,8 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--max-hours", type=int, choices=(8, 24), default=24)
     parser.add_argument("--config", type=Path, help="Optional complete or partial ModicumConfig JSON")
+    parser.add_argument("--continuation-players", choices=("opponent", "both"),
+        help="Who chooses a hidden continuation at the depth boundary; default: opponent")
     parser.add_argument("--project", default="clever-overview-399515")
     parser.add_argument("--region", default="europe-west1")
     parser.add_argument("--bucket", default="gs://clever-overview-399515-fhp-escher-results/hunl")
