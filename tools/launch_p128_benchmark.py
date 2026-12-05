@@ -181,7 +181,7 @@ def submit_prepared(directory):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", choices=("slumbot", "gtow"))
-    parser.add_argument("--policy-hours", type=int, choices=(128, 200), default=128)
+    parser.add_argument("--policy-hours", type=int, choices=(128, 200, 368), default=128)
     parser.add_argument("--run-name")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--submit-prepared", type=Path, help="Submit an existing checked launch bundle")

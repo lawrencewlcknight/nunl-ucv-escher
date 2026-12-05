@@ -116,7 +116,7 @@ def test_slumbot_transport_uses_long_timeout_no_post_retry():
 
 
 @pytest.mark.parametrize('hours,provider,hand_count', [(128, 'gtow', 8000), (128, 'slumbot', 20000),
-                                                     (200, 'slumbot', 8000)])
+                                                     (200, 'slumbot', 8000), (368, 'slumbot', 8000)])
 def test_full_production_budget_has_no_pilot(tmp_path, monkeypatch, hours, provider, hand_count):
     # Exercise production loop and budget with cheap offline terminal hands.
     class Client:
@@ -148,34 +148,37 @@ def test_full_production_budget_has_no_pilot(tmp_path, monkeypatch, hours, provi
     assert guard.attempted == 1
 
 
-def test_p200_offline_wire_protocol_and_identity(policy, tmp_path):
+@pytest.mark.parametrize('hours', [200, 368])
+def test_later_policy_offline_wire_protocol_and_identity(policy, tmp_path, hours):
+    label = f'P{hours}'
     # Reuse a real tiny policy while exercising P200 labels and selection.
     for suffix in ['pkl', 'json']:
-        (policy / f'P128.{suffix}').rename(policy / f'P200.{suffix}')
-    marker = json.loads((policy / 'P200.json').read_text())
-    marker['label'] = 'P200'
-    (policy / 'P200.json').write_text(json.dumps(marker))
+        (policy / f'P128.{suffix}').rename(policy / f'{label}.{suffix}')
+    marker = json.loads((policy / f'{label}.json').read_text())
+    marker['label'] = label
+    (policy / f'{label}.json').write_text(json.dumps(marker))
     manifest = json.loads((policy / 'continuation.json').read_text())
-    manifest['checkpoints'] = {'P200': marker}
+    manifest['checkpoints'] = {label: marker}
     (policy / 'continuation.json').write_text(json.dumps(manifest))
     server = MockServer('slumbot')
     report = benchmark.run_benchmark(policy, tmp_path / 'p200-result', provider='slumbot',
-        policy_hours=200, smoke=True, client_factory=client_factory('slumbot', server))
-    assert report['status'] == 'COMPLETE' and report['policy'] == 'P200'
+        policy_hours=hours, smoke=True, client_factory=client_factory('slumbot', server))
+    assert report['status'] == 'COMPLETE' and report['policy'] == label
     assert report['completed_confirmation_hands'] == report['fresh_hand_attempts'] == 8
     assert report['completed_pilot_hands'] == 0
     assert not any('login' in r[1] for r in server.requests)
-    (policy / 'P200.pkl').write_bytes(b'corrupt')
+    (policy / f'{label}.pkl').write_bytes(b'corrupt')
     server = MockServer('slumbot')
     with pytest.raises(ValueError, match='Policy hash'):
         benchmark.run_benchmark(policy, tmp_path / 'p200-rejected', provider='slumbot',
-            policy_hours=200, smoke=True, client_factory=client_factory('slumbot', server))
+            policy_hours=hours, smoke=True, client_factory=client_factory('slumbot', server))
     assert not server.requests
 
 
-def test_p200_gto_not_enabled(tmp_path):
+@pytest.mark.parametrize('hours', [200, 368])
+def test_later_policy_gto_not_enabled(tmp_path, hours):
     with pytest.raises(ValueError, match='not enabled'):
-        benchmark.run_benchmark(tmp_path, tmp_path / 'wrong', provider='gtow', policy_hours=200)
+        benchmark.run_benchmark(tmp_path, tmp_path / 'wrong', provider='gtow', policy_hours=hours)
 
 
 def test_deadline_stops_within_a_hand(policy, tmp_path, monkeypatch):

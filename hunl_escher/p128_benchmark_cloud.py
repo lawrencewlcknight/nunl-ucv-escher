@@ -69,7 +69,7 @@ def main(argv=None):
     parser.add_argument("--source-uri", required=True)
     parser.add_argument("--output-uri", required=True)
     parser.add_argument("--provider", required=True, choices=("slumbot", "gtow"))
-    parser.add_argument("--policy-hours", type=int, choices=(128, 200), default=128)
+    parser.add_argument("--policy-hours", type=int, choices=(128, 200, 368), default=128)
     parser.add_argument("--project", required=True)
     parser.add_argument("--gto-secret", default="gtowizard-benchmark-api-key")
     args = vars(parser.parse_args(argv))

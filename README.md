@@ -287,3 +287,14 @@ state. It exports P302/P308/P314/P320/P326/P332/P338/P344/P350/P356/P362/P368,
 then runs P368 vs P296 and all twelve adjacent comparisons. VM resources,
 checkpoint cadence and evaluation design match the P224-to-P296 experiment.
 No external benchmark or chat automation is included.
+
+
+### HUNL P368 against Slumbot
+
+The [private P368 Slumbot benchmark](docs/P368_SLUMBOT_BATCH.md) evaluates the
+verified P368 policy at iteration 17331 in a separate Google Batch job. It plays
+8,000 hands with no pilot, using the same bounded single-client implementation
+as P200. Results include raw bb/100 and a 95% confidence interval. Resources are
+`c4-standard-2`, one Torch thread, and a 26-hour task limit with zero retries.
+Preparation is offline; submission is explicit. No training or chat automation
+is involved.

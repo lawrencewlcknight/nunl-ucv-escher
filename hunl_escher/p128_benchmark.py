@@ -222,7 +222,7 @@ def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--experiment", required=True, type=Path, help="Directory containing the verified policy, marker and continuation.json")
-    parser.add_argument("--policy-hours", type=int, choices=(128, 200), default=128)
+    parser.add_argument("--policy-hours", type=int, choices=(128, 200, 368), default=128)
     parser.add_argument("--output", required=True, type=Path, help="New immutable benchmark output directory")
     parser.add_argument("--max-seconds", type=float, default=86400)
     parser.add_argument("--provider", required=True, choices=tuple(COUNTS))

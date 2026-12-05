@@ -28,7 +28,7 @@ def launcher():
 
 
 @pytest.mark.parametrize('hours,provider,counts', [(128, 'gtow', (0, 8000)),
-    (128, 'slumbot', (0, 20000)), (200, 'slumbot', (0, 8000))])
+    (128, 'slumbot', (0, 20000)), (200, 'slumbot', (0, 8000)), (368, 'slumbot', (0, 8000))])
 def test_separate_bounded_batch_bundle(tmp_path, hours, provider, counts):
     mod = launcher()
     output = tmp_path / provider
@@ -73,7 +73,7 @@ def test_preparation_is_offline_and_changed_bundle_cannot_submit(tmp_path, monke
         mod.submit_prepared(tmp_path / 'bundle')
 
 
-@pytest.mark.parametrize('hours', [128, 200])
+@pytest.mark.parametrize('hours', [128, 200, 368])
 def test_download_only_three_required_artifacts(tmp_path, monkeypatch, hours):
     source = tmp_path / 'source'
     source.mkdir()
@@ -101,10 +101,11 @@ def test_download_only_three_required_artifacts(tmp_path, monkeypatch, hours):
     assert seen == ['continuation.json']
 
 
-def test_p200_rejects_changed_hand_budget_before_submission(tmp_path, monkeypatch):
+@pytest.mark.parametrize('hours', [200, 368])
+def test_later_policy_rejects_changed_hand_budget_before_submission(tmp_path, monkeypatch, hours):
     mod = launcher()
-    plan = mod.build_bundle(tmp_path / 'bundle', provider='slumbot', policy_hours=200,
-                            run_name='hunl-p200-test')
+    plan = mod.build_bundle(tmp_path / 'bundle', provider='slumbot', policy_hours=hours,
+                            run_name=f'hunl-p{hours}-test')
     plan['confirmation_hands'] = 20000
     (tmp_path / 'bundle/launch.json').write_text(json.dumps(plan))
     monkeypatch.setattr(mod.subprocess, 'run', lambda *a, **k: pytest.fail('Must reject before network'))
@@ -112,17 +113,18 @@ def test_p200_rejects_changed_hand_budget_before_submission(tmp_path, monkeypatc
         mod.submit_prepared(tmp_path / 'bundle')
 
 
-def test_p200_duplicate_job_cannot_consume_more_hands(tmp_path, monkeypatch):
+@pytest.mark.parametrize('hours', [200, 368])
+def test_later_policy_duplicate_job_cannot_consume_more_hands(tmp_path, monkeypatch, hours):
     from types import SimpleNamespace
     mod = launcher()
-    mod.build_bundle(tmp_path / 'bundle', provider='slumbot', policy_hours=200,
-                     run_name='hunl-p200-test')
+    mod.build_bundle(tmp_path / 'bundle', provider='slumbot', policy_hours=hours,
+                     run_name=f'hunl-p{hours}-test')
     monkeypatch.setattr(mod, 'verify_remote_manifest', lambda plan: None)
     calls = []
     def run(command, **kwargs):
         calls.append(command)
         assert command[1:4] == ['batch', 'jobs', 'list']
-        return SimpleNamespace(stdout=json.dumps([{'name': 'projects/test/locations/europe-west1/jobs/hunl-p200-test'}]))
+        return SimpleNamespace(stdout=json.dumps([{'name': f'projects/test/locations/europe-west1/jobs/hunl-p{hours}-test'}]))
     monkeypatch.setattr(mod.subprocess, 'run', run)
     with pytest.raises(ValueError, match='already exists'):
         mod.submit_prepared(tmp_path / 'bundle')
