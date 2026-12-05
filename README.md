@@ -12,6 +12,12 @@ turn all-in draw equity, blocker/kicker contrasts, checkpoint comparisons and a
 locked assessment split. A self-contained HTML report identifies specific costly
 decisions; no training or external API is required.
 
+The [P368 depth-limited search comparison](docs/p368_search_comparison.md) wraps
+the frozen P368 policy with Modicum-style multi-valued continuation search. It
+includes private-information tests, paired head-to-head evaluation and a bounded
+Google Batch launcher. The neural adaptation and its differences from the
+published Modicum agent are documented; improvement remains an empirical question.
+
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.
 A versioned Python adapter supplies exact chip amounts, public history and
