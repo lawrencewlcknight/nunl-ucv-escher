@@ -17,6 +17,9 @@ from launch_learning_check import source_archive
 
 EXPERIMENT = "hunl_p368_search_comparison_v1"
 BILATERAL_EXPERIMENT = "hunl_p368_bilateral_search_comparison_v1"
+RUNTIME_REVISION = 2
+# Keep obsolete-bundle rejection independent of the search runtime imports.
+BELIEF_POLICY_REVISION = 2
 
 
 def digest(path):
@@ -36,16 +39,22 @@ def configuration(value=None, continuation_players=None):
 
 
 def validate_plan(plan):
+    if plan.get("runtime_revision") != RUNTIME_REVISION:
+        raise ValueError(
+            "This prepared search bundle uses the affected APT bootstrap. "
+            "Prepare a fresh bundle with a new run name and output directory; "
+            "do not resubmit or overwrite the failed bundle.")
+    if plan.get("belief_policy_revision") != BELIEF_POLICY_REVISION:
+        raise ValueError(
+            "This prepared search bundle predates committed-policy range bookkeeping. "
+            "Prepare a fresh bundle with a new run name and output directory; "
+            "the bootstrap-only r1 bundles do not contain the range fix.")
     profile = benchmark_profile(368)
     stored_config = plan.get("search_config")
     if not isinstance(stored_config, dict):
         raise ValueError("Search configuration must be a complete validated ModicumConfig")
     expanded_config = configuration(stored_config)
     bilateral = expanded_config["continuation_players"] == "both"
-    # Published v1 bundles predate this field. Preserve their original command
-    # bytes when reconstructing the bounded job, while validating every old field.
-    if "continuation_players" not in stored_config and plan.get("experiment") == EXPERIMENT:
-        expanded_config.pop("continuation_players")
     if expanded_config != stored_config:
         raise ValueError("Search configuration must contain the complete validated ModicumConfig")
     required = dict(experiment=BILATERAL_EXPERIMENT if bilateral else EXPERIMENT,
@@ -86,7 +95,7 @@ def make_job(plan):
     job = job_spec(script, plan["service_account"], boot_disk_gb=plan["disk_gb"],
         max_run_seconds=plan["task_max_hours"] * 3600,
         labels={"purpose": "hunl-p368-bilateral-search" if plan["experiment"] == BILATERAL_EXPERIMENT
-                else "hunl-p368-search-comparison"})
+                else "hunl-p368-search-comparison", "belief-policy-revision": str(BELIEF_POLICY_REVISION)})
     task = job["taskGroups"][0]["taskSpec"]
     task["computeResource"]["memoryMib"] = 60000
     job["allocationPolicy"]["instances"][0]["policy"]["machineType"] = "c4-standard-16"
@@ -114,6 +123,8 @@ def build_bundle(output, *, run_name, max_hours=24, config=None, continuation_pl
     search_config = configuration(config, continuation_players)
     bilateral = search_config["continuation_players"] == "both"
     plan = dict(experiment=BILATERAL_EXPERIMENT if bilateral else EXPERIMENT,
+        runtime_revision=RUNTIME_REVISION,
+        belief_policy_revision=BELIEF_POLICY_REVISION,
         policy_hours=368, source_uri=profile["uri"],
         expected_manifest_sha256=profile["manifest_sha256"], expected_policy_sha256=profile["policy_sha256"],
         machine="c4-standard-16", memory_mib=60000, workers=16, torch_threads=1,

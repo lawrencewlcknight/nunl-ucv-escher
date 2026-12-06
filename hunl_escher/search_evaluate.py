@@ -34,6 +34,7 @@ def _config_dict(config):
 
 def comparison_description(config):
     """Identify the modeled continuation game separately from the real opponent."""
+    from .modicum import BELIEF_POLICY_REVISION
     players = _config_dict(config).get("continuation_players", "opponent")
     if players not in ("opponent", "both"):
         raise ValueError("Unknown continuation_players")
@@ -41,6 +42,7 @@ def comparison_description(config):
         search_variant=("both_player_continuations" if players == "both"
                         else "opponent_only_continuations"),
         continuation_players=players,
+        belief_policy_revision=BELIEF_POLICY_REVISION,
         continuation_bias_multiplier=10,
         continuation_choice_visibility=("simultaneous_hidden" if players == "both"
                                         else "opponent_only"),

@@ -34,6 +34,10 @@ def bootstrap(command, uri, digest, *, parallel=True):
         "apt-get -o Acquire::Retries=3 install -y -qq ca-certificates curl gnupg python3-venv procps",
         "curl --fail --retry 3 https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg",
         "echo 'deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main' > /etc/apt/sources.list.d/google-cloud-sdk.list",
+        # GnuPG and a caller's restrictive umask can create root-only files.
+        # APT verifies repository signatures as the unprivileged _apt user.
+        # These two files contain public repository metadata, not credentials.
+        "chmod 0644 /usr/share/keyrings/cloud.google.gpg /etc/apt/sources.list.d/google-cloud-sdk.list",
         "apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update -qq",
         "apt-get install -y -qq google-cloud-cli",
         "python3 -m venv /workspace/venv",

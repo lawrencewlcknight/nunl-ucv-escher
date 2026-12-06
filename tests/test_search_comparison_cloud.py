@@ -45,8 +45,13 @@ def test_offline_bounded_bundle_and_immutable_source(tmp_path, monkeypatch, hour
     assert plan["evaluation_max_hours"] == hours - 2
     assert plan["workers"] == 16 and plan["torch_threads"] == 1
     assert plan["search_config"]["continuation_players"] == continuation_players
+    assert plan["search_config"]["max_decision_seconds"] == 60.0
+    assert plan["search_config"]["iterations"] == 4096
     expected_experiment = mod.BILATERAL_EXPERIMENT if continuation_players == "both" else mod.EXPERIMENT
     assert plan["experiment"] == expected_experiment
+    assert plan["runtime_revision"] == 2
+    assert plan["belief_policy_revision"] == 2
+    assert job["labels"]["belief-policy-revision"] == "2"
     assert job["labels"]["purpose"] == ("hunl-p368-bilateral-search" if continuation_players == "both"
                                          else "hunl-p368-search-comparison")
     assert plan["evaluation_design"] == dict(pilot_groups=16, minimum=1000, maximum=20000,
@@ -56,6 +61,8 @@ def test_offline_bounded_bundle_and_immutable_source(tmp_path, monkeypatch, hour
     assert "OMP_NUM_THREADS=1" in script
     assert "--max-seconds " + str((hours - 2) * 3600) in script
     assert "--task-max-seconds " + str(hours * 3600) in script
+    assert '"max_decision_seconds":60.0' in script
+    assert '"iterations":4096' in script
     assert plan["source_sha256"] == sha256_file(output / "source.tar.gz")
     with tarfile.open(output / "source.tar.gz") as archive:
         names = archive.getnames()
@@ -66,7 +73,8 @@ def test_offline_bounded_bundle_and_immutable_source(tmp_path, monkeypatch, hour
 
 def test_shell_script_and_config_roundtrip(tmp_path):
     mod = launcher()
-    from hunl_escher.modicum import ModicumConfig
+    from hunl_escher.modicum import BELIEF_POLICY_REVISION, ModicumConfig
+    assert mod.BELIEF_POLICY_REVISION == BELIEF_POLICY_REVISION
     config = ModicumConfig()
     plan = mod.build_bundle(tmp_path / "bundle", run_name="hunl-p368-search-test", config=config)
     assert mod.configuration(plan["search_config"]) == plan["search_config"]
@@ -99,40 +107,52 @@ def test_bilateral_identity_cannot_disagree_with_mode(tmp_path):
         mod.validate_plan(plan)
 
 
-def test_legacy_plan_reconstructs_original_prepared_job_bytes(tmp_path):
+def test_current_plan_requires_complete_search_configuration(tmp_path):
     mod = launcher()
     plan = mod.build_bundle(tmp_path / "bundle", run_name="hunl-p368-search-20261205")
     del plan["search_config"]["continuation_players"]
-    plan["source_sha256"] = "47d78b3d63526d13294e0c34d3f4dc5b64af85e22ec1fd00dd092f19ac373793"
-    job, script = mod.make_job(plan)
-    # Recorded SHA-256 of the already-prepared 2026-12-05 opponent-only job.
-    original = "cc1dabc3dbbf01cfaecb0113c1a02e9d1ccc176e050be0d53fae486f300ba673"
-    assert mod.hashlib.sha256((json.dumps(job, indent=2) + "\n").encode()).hexdigest() == original
-    assert "continuation_players" not in script
-    del plan["search_config"]["rollouts"]
     with pytest.raises(ValueError, match="complete validated"):
         mod.validate_plan(plan)
 
 
-def test_legacy_prepared_bundle_can_be_submitted_without_rewriting(tmp_path, monkeypatch):
+@pytest.mark.parametrize("continuation_players", ["opponent", "both"])
+@pytest.mark.parametrize("runtime_revision", [None, 1])
+def test_affected_prepared_bundle_is_rejected_before_cloud_without_rewriting(
+        tmp_path, monkeypatch, continuation_players, runtime_revision):
     mod = launcher()
     output = tmp_path / "bundle"
-    plan = mod.build_bundle(output, run_name="hunl-p368-search-test")
-    del plan["search_config"]["continuation_players"]
-    job, script = mod.make_job(plan)
-    (output / "job.json").write_text(json.dumps(job, indent=2) + "\n")
-    (output / "run.sh").write_text(script)
-    plan["job_sha256"] = mod.digest(output / "job.json")
+    plan = mod.build_bundle(output, run_name="hunl-p368-search-test",
+                            continuation_players=continuation_players)
+    if runtime_revision is None:
+        del plan["runtime_revision"]
+    else:
+        plan["runtime_revision"] = runtime_revision
     (output / "launch.json").write_text(json.dumps(plan, indent=2) + "\n")
     before = {name: (output / name).read_bytes() for name in ("launch.json", "job.json", "run.sh", "source.tar.gz")}
-    monkeypatch.setattr(mod, "verify_remote_manifest", lambda plan: None)
-    calls = []
-    def run(command, **kwargs):
-        calls.append(command)
-        return SimpleNamespace(stdout="[]")
-    monkeypatch.setattr(mod.subprocess, "run", run)
-    mod.submit_prepared(output)
-    assert calls[-1][1:4] == ["batch", "jobs", "submit"]
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: pytest.fail("Affected bundle must not access cloud"))
+    with pytest.raises(ValueError, match="affected APT bootstrap.*Prepare a fresh bundle"):
+        mod.submit_prepared(output)
+    assert all((output / name).read_bytes() == content for name, content in before.items())
+
+
+@pytest.mark.parametrize("continuation_players", ["opponent", "both"])
+@pytest.mark.parametrize("belief_policy_revision", [None, 1])
+def test_bootstrap_only_bundle_rejected_before_cloud_without_rewriting(
+        tmp_path, monkeypatch, continuation_players, belief_policy_revision):
+    mod = launcher()
+    output = tmp_path / "bundle"
+    plan = mod.build_bundle(output, run_name="hunl-p368-search-test",
+                            continuation_players=continuation_players)
+    assert plan["runtime_revision"] == 2
+    if belief_policy_revision is None:
+        del plan["belief_policy_revision"]
+    else:
+        plan["belief_policy_revision"] = belief_policy_revision
+    (output / "launch.json").write_text(json.dumps(plan, indent=2) + "\n")
+    before = {name: (output / name).read_bytes() for name in ("launch.json", "job.json", "run.sh", "source.tar.gz")}
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: pytest.fail("Affected bundle must not access cloud"))
+    with pytest.raises(ValueError, match="predates committed-policy range bookkeeping.*Prepare a fresh bundle"):
+        mod.submit_prepared(output)
     assert all((output / name).read_bytes() == content for name, content in before.items())
 
 
@@ -346,3 +366,4 @@ def test_worker_passes_frozen_design_and_reduces_budget_after_slow_setup(tmp_pat
     assert result["status"] == "COMPLETE"
     assert result["evaluation"]["inference_label"] == "COMPLETE_POWER_LIMITED"
     assert result["comparison"]["continuation_players"] == continuation_players
+    assert result["comparison"]["belief_policy_revision"] == 2

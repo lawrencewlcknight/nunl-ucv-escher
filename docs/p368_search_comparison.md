@@ -11,6 +11,21 @@ rollouts and for explicitly reported fallbacks. No training, policy refit,
 Slumbot calls or GTO Wizard calls occur in this experiment.
 The trained weights remain unchanged.
 
+The revised range bookkeeping distinguishes policies considered during a search
+from policies committed to actual play. At a real decision, the committed
+strategy covers possible private hands at that public position; a P368 fallback
+commits P368 rather than retaining an earlier hypothetical search strategy.
+When an action is observed, its likelihood is frozen before the next search, so
+a later solve cannot retrospectively change the range update for that action.
+Unobserved future positions remain speculative. The launch manifest and
+evaluation reports identify this behavior as `belief_policy_revision: 2`.
+For an accepted search, the current solve supplies visited hypothetical-hand
+rows and P368 supplies unvisited rows; the actually returned row is recorded
+explicitly. These counterfactual rows remain an approximate range model. The
+correction preserves historical reach bookkeeping without changing how CFR
+re-solves the latest opponent action inside its local game. Freezing snapshots
+does not require extra neural inference after the decision deadline.
+
 ## Experimental design
 
 One independent observation is a duplicate group: two hands with the same ordered
@@ -116,12 +131,30 @@ are unnecessary. Preparation does not download model weights.
 | Worker VM | `c4-standard-16` |
 | Task CPU / memory | 16 vCPU / 60,000 MiB |
 | Evaluation workers | 16, each with one Torch thread |
+| Search cap | 4,096 sampled iterations or 60 seconds per decision |
+| Public decision depth / rollouts | 3 / 3 |
+| Minimum root updates | 16; otherwise fall back to P368 |
 | Boot disk | 50 GB Hyperdisk Balanced |
 | Default task hard cap | 24 hours, including dependency setup and publication |
 | Default evaluation cap | 22 hours |
 | Smaller selectable budget | 8-hour task / 6-hour evaluation |
 | Automatic task retries | Zero |
 | Analytics upload interval | 120 seconds, from a separate publisher thread |
+
+Both search variants now use a 60-second decision budget and a 4,096-iteration
+ceiling, increased from 20 seconds and 512 iterations. The larger ceiling makes
+it less likely that the iteration limit prevents search from using the extra
+time. These are experimental computation limits, not Modicum's original
+street-specific settings. Range construction and neural inference consume part
+of the decision budget; neither limit guarantees convergence.
+
+The overall evaluation and task budgets are unchanged. More computation per
+decision may reduce the number of complete duplicate groups and widen the
+win-rate interval. The unchanged pilot selects the feasible main sample, subject
+to its minimum, and can decline confirmation if that minimum is infeasible.
+Interpret the score alongside applied-search frequency, fallback reasons and
+completed iterations: a negative result dominated by fallback would not rule
+out stronger search with more computation.
 
 The start timestamp is set before dependency setup. A slow setup reduces the
 available evaluation time further, preserving a final publication allowance.
@@ -143,13 +176,35 @@ analytics snapshot. A final upload failure fails the task.
 
 ## Prepare and submit
 
+The original `hunl-p368-search-20261205` job failed during dependency setup,
+before loading P368 or playing any hands. The launcher's `umask 077` caused
+Google's public signing key to be created without read permission for APT's
+`_apt` user. APT reported `NO_PUBKEY C0BA5CE6DC6315A3` and exited with code 100.
+Runtime revision 2 explicitly sets mode `0644` on the public keyring and APT
+source list, while retaining private permissions for experiment files and
+repository-signature verification. Bundles with the affected original bootstrap
+are rejected before cloud access; they must be prepared afresh. Keep the failed job and its
+storage prefix as historical records, and use a new name for the corrected run.
+The bootstrap correction itself leaves the search configuration, P368 identity
+and resource limits unchanged.
+
+The initial bootstrap-only replacement bundles ending in `20261206-r1` were
+prepared before the range-bookkeeping correction. They are also rejected for
+submission. The `20261206-r2` bundles added the range correction, retaining the
+original 20-second and 512-iteration limits. They remain valid historical
+bundles, but are superseded for this experiment by `20261206-r3`, which uses
+60 seconds and 4,096 iterations. Use the fresh `r3` bundles; they include both
+`runtime_revision: 2` and `belief_policy_revision: 2`. The P368 weights, pilot,
+VM, worker count and overall budgets are unchanged. Keep earlier bundles intact
+as launch records.
+
 Prepare a reviewable bundle without creating paid resources:
 
 ```bash
 cd /Users/lawrenceknight/Documents/deep_cfr_v3/hunl-ucv-escher
 python3 tools/launch_search_comparison.py \
-  --run-name hunl-p368-search-20261205 \
-  --output outputs/cloud-hunl-p368-search-20261205 \
+  --run-name hunl-p368-search-20261206-r3 \
+  --output outputs/cloud-hunl-p368-search-20261206-r3 \
   --max-hours 24
 ```
 
@@ -163,7 +218,7 @@ Submit the prepared bundle explicitly:
 
 ```bash
 python3 tools/launch_search_comparison.py \
-  --submit-prepared outputs/cloud-hunl-p368-search-20261205
+  --submit-prepared outputs/cloud-hunl-p368-search-20261206-r3
 ```
 
 `--execute` can prepare and submit in one invocation when explicitly desired.
@@ -180,7 +235,7 @@ not evidence of completion. Detailed `*.jsonl` journals stay in Cloud Storage
 unless separately requested.
 
 ```bash
-RUN="hunl-p368-search-20261205"
+RUN="hunl-p368-search-20261206-r3"
 PREFIX="gs://clever-overview-399515-fhp-escher-results/hunl/$RUN"
 DEST="outputs/$RUN-results"
 mkdir -p "$DEST/evaluation"

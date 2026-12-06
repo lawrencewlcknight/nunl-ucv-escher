@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, replace
 from itertools import combinations
+from types import MappingProxyType
 import math
 import random
 import time
@@ -29,13 +30,14 @@ HANDS = tuple(combinations(range(52), 2))
 HAND_INDEX = {hand: index for index, hand in enumerate(HANDS)}
 HAND_ARRAY = np.asarray(HANDS, dtype=np.int16)
 CONTINUATIONS = ("blueprint", "fold_x10", "call_x10", "raise_x10")
+BELIEF_POLICY_REVISION = 2
 
 
 @dataclass(frozen=True)
 class ModicumConfig:
     seed: int = 20261205
-    iterations: int = 512
-    max_decision_seconds: float = 20.0
+    iterations: int = 4096
+    max_decision_seconds: float = 60.0
     public_depth: int = 3
     rollouts: int = 3
     focus_probability: float = 0.5
@@ -70,6 +72,11 @@ def information_key(view: DecisionView) -> str:
     """Perfect recall within the exact learner action abstraction."""
     return repr((view.actor, tuple(sorted(view.hole_cards)), view.board_cards,
                  view.public_history))
+
+
+def public_context(view: DecisionView) -> tuple:
+    """A betting decision shared by every possible private holding."""
+    return view.actor, view.board_cards, view.public_history
 
 
 def continuation_key(state, player: int) -> str:
@@ -202,29 +209,103 @@ class PublicBeliefs:
     The joint root distribution multiplies these two reaches and chance/card
     compatibility. A floor mixes each observed action likelihood toward a
     uniform legal policy; it prevents impossible posteriors after unseen play.
+
+    Solver policies at hypothetical nodes are speculative. A returned decision
+    commits a separate all-hand model (blueprint for unsupported holdings).
+    Once an action is observed, its model is frozen, even if its likelihood
+    has not yet been evaluated. Neural blueprint rows are evaluated lazily;
+    the blueprint is fixed throughout the hand.
     """
     def __init__(self, game, oracle, floor):
         self.game, self.oracle, self.floor = game, oracle, floor
         self.likelihood_cache = {}
-        self.solved_policies = {}
+        self.speculative_policies = {}
+        self.committed_policies = {}
+        self.observed_policies = {}
         self.off_menu_actions = 0
 
     def remember(self, solver):
+        """Retain hypothetical policies without rewriting played decisions."""
         for key, node in solver.nodes.items():
             if node.average_updates and not key.startswith("('continuation'"):
-                self.solved_policies[key] = solver.strategy(key, node.legal_actions)
-        # A search may change an observed action's estimated likelihood. It is
-        # cheap to recompute from the cached neural rows, and avoids stale Bayes.
-        self.likelihood_cache.clear()
+                self.speculative_policies[key] = dict(solver.strategy(key, node.legal_actions))
+        self.likelihood_cache = {
+            key: value for key, value in self.likelihood_cache.items()
+            if key[0] in self.observed_policies or key[0] in self.committed_policies
+        }
+
+    @staticmethod
+    def _freeze(policies):
+        return MappingProxyType({hand: MappingProxyType(dict(policy))
+                                 for hand, policy in policies.items()})
+
+    def _speculative_at(self, view):
+        policies = {}
+        if not self.speculative_policies:
+            return self._freeze(policies)
+        for hand in HANDS:
+            policy = self.speculative_policies.get(information_key(replace(view, hole_cards=hand)))
+            if policy is not None:
+                policies[hand] = policy
+        return self._freeze(policies)
+
+    def commit(self, view, probabilities, solver=None):
+        """Commit this decision, including fallback, before returning to play.
+
+        Only this accepted solver supplies counterfactual rows. Earlier
+        hypothetical solves must not fill missing rows. With no accepted solve,
+        every holding uses the blueprint; the actual returned row is explicit.
+        Repeated queries may replace a decision until its action is observed.
+        """
+        context = public_context(view)
+        if context in self.observed_policies:
+            raise ValueError("Cannot change a decision after its action was observed")
+        policies = {}
+        if solver is not None:
+            # The solver exposes nodes by copy; materialise that snapshot once.
+            nodes = solver.nodes
+            for hand in HANDS:
+                key = information_key(replace(view, hole_cards=hand))
+                node = nodes.get(key)
+                if node is not None and node.average_updates:
+                    policies[hand] = solver.strategy(key, node.legal_actions)
+        policies[tuple(sorted(view.hole_cards))] = probabilities
+        self.committed_policies[context] = self._freeze(policies)
+        self.likelihood_cache = {key: value for key, value in self.likelihood_cache.items()
+                                 if key[0] != context}
+
+    def observe(self, view):
+        """Freeze every past action before a new solve can change its model.
+
+        This includes actions omitted from a subsequent root range because
+        they lie inside the new local game. No neural inference is needed,
+        so bookkeeping can finish even when the search budget has elapsed.
+        """
+        dummy = tuple(c for c in range(52) if c not in view.board_cards)[:4]
+        state = self.game.new_initial_state()
+        cursor = 0
+        for code in view.public_history:
+            if code == 0:
+                card = dummy[cursor] if cursor < 4 else view.board_cards[cursor - 4]
+                state.apply_native_action(int(card))
+                cursor += 1
+            else:
+                acting_view = state.decision_view()
+                context = public_context(acting_view)
+                if context not in self.observed_policies:
+                    snapshot = self.committed_policies.get(context)
+                    if snapshot is None:
+                        snapshot = self._speculative_at(acting_view)
+                    self.observed_policies[context] = snapshot
+                state.apply_native_action(native_from_code(code))
 
     def likelihood(self, view, native):
-        cache_key = (view.public_history, view.board_cards, native)
+        context = public_context(view)
+        cache_key = (context, native)
         if cache_key in self.likelihood_cache:
             return self.likelihood_cache[cache_key]
         valid = ~np.isin(HAND_ARRAY, view.board_cards).any(axis=1)
         indices = np.flatnonzero(valid)
-        views = [replace(view, hole_cards=HANDS[i]) for i in indices]
-        policies = self.oracle.many(views)
         try:
             action = view.native_actions.index(native)
         except ValueError:
@@ -232,15 +313,29 @@ class PublicBeliefs:
             # closed for off-menu remote opponents; no silent action rounding.
             self.off_menu_actions += 1
             raise ValueError("Off-menu public action: expand the search abstraction before live API use")
+        snapshot = self.observed_policies.get(context)
+        if snapshot is None:
+            snapshot = self.committed_policies.get(context)
+        if snapshot is None:
+            snapshot = self._speculative_at(view)
+        # Evaluate only unsupported holdings. Committing/freezing a model does
+        # not require precomputing 1,326 neural rows at the decision deadline.
+        missing = [i for i in indices if HANDS[i] not in snapshot]
+        policies = self.oracle.many([replace(view, hole_cards=HANDS[i]) for i in missing])
+        fallbacks = dict(zip(missing, policies))
         values = np.zeros(len(HANDS))
         uniform = 1 / sum(view.legal_mask)
-        for index, candidate, fallback in zip(indices, views, policies):
-            policy = self.solved_policies.get(information_key(candidate), fallback)
+        for index in indices:
+            policy = snapshot.get(HANDS[index])
+            if policy is None:
+                policy = fallbacks[index]
             values[index] = (1 - self.floor) * policy.get(action, 0.0) + self.floor * uniform
+        values.flags.writeable = False
         self.likelihood_cache[cache_key] = values
         return values
 
     def at(self, view, stop=None):
+        self.observe(view)
         history = view.public_history if stop is None else view.public_history[:stop]
         dummy = tuple(c for c in range(52) if c not in view.board_cards)[:4]
         state = self.game.new_initial_state()
@@ -463,14 +558,21 @@ class ModicumPolicy:
         deadline = started + self.config.max_decision_seconds
         rows_before = self.oracle.rows
         self._stats["decisions"] += 1
+        # Freeze all observed actions, not just the prefix before the local
+        # root. This bookkeeping is cheap and must survive search timeouts.
+        self.beliefs.observe(view)
         fallback = self.oracle.probabilities(view)
         self.oracle.deadline = deadline
         try:
-            result = self._search(view, deadline, fallback)
-        except SearchBudgetExpired:
-            self._stats["fallback_decisions"] += 1
-            self._stats["stop_preprocessing_time_limit"] += 1
-            result = fallback
+            try:
+                result, solver = self._search(view, deadline, fallback)
+            except SearchBudgetExpired:
+                self._stats["fallback_decisions"] += 1
+                self._stats["stop_preprocessing_time_limit"] += 1
+                result, solver = fallback, None
+            self.beliefs.commit(view, result, solver)
+            if solver is not None:
+                self.beliefs.remember(solver)
         finally:
             self.oracle.deadline = None
             self.last_history = view.public_history
@@ -542,8 +644,8 @@ class ModicumPolicy:
             result = solver.strategy(information_key(view), tuple(fallback), default=fallback)
             self._stats["searched_decisions"] += 1
             self._stats["policy_l1_change"] += sum(abs(result[a] - fallback[a]) for a in fallback)
-            self.beliefs.remember(solver)
         else:
             result = fallback
             self._stats["fallback_decisions"] += 1
-        return result
+            solver = None
+        return result, solver
