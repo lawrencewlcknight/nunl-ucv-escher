@@ -30,6 +30,14 @@ conditional values and restricted-game best responses complement sampled matches
 Its separate eight-worker Batch job uses a six-hour diagnostic budget and does
 not modify the trained blueprint or call external opponents.
 
+The [P368 advanced-search experiment](docs/p368_advanced_search.md) adds vectorized
+full-range turn/river solving, CFR+ on the river, and consistent committed action
+likelihoods. It retains P368 preflop/flop and compares the new policy with the
+original bilateral baseline against P368 on matched duplicate deals. Its separate
+16-worker Batch job has a 24-hour evaluation budget and downloads analytics only.
+Local numerical and integration checks pass; a playing-strength gain remains to
+be established by the experiment.
+
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.
 A versioned Python adapter supplies exact chip amounts, public history and
