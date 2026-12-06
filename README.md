@@ -23,6 +23,13 @@ tests revised search against the unchanged P368 blueprint. Both players receive
 hidden continuation choices at the depth boundary, with the original multiplier
 and computation budget retained. It has its own Batch job and results prefix.
 
+The [P368 controlled river-search diagnostic](docs/p368_river_search_diagnostic.md)
+compares range construction, sampled-solver initialization and iteration budgets
+against a full-tree CFR reference on 16 restricted terminal river games. Exact
+conditional values and restricted-game best responses complement sampled matches.
+Its separate eight-worker Batch job uses a six-hour diagnostic budget and does
+not modify the trained blueprint or call external opponents.
+
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.
 A versioned Python adapter supplies exact chip amounts, public history and

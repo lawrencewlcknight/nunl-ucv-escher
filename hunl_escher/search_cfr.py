@@ -88,6 +88,7 @@ class _Node:
     strategy_sum: list[float]
     regret_updates: int = 0
     average_updates: int = 0
+    initial_policy: tuple[float, ...] | None = None
 
 
 @dataclass
@@ -150,6 +151,9 @@ class ExternalSamplingCFR:
     Subsequently, no positive regret means uniform play, as in ordinary CFR.
     ``strategy(..., default=...)`` separately provides the caller's fallback
     when an information set has accumulated no average-policy mass.
+    Opting into ``preserve_default_until_regret_update`` retains the initial
+    default after average-only visits until the first committed regret update.
+    The historical initialization behavior remains the default.
 
     ``proposal_policy(state, target_policy)`` optionally changes only how the
     non-traverser's action is sampled. Its normalized probabilities must cover
@@ -172,11 +176,14 @@ class ExternalSamplingCFR:
         seed: int = 0,
         default_policy: DefaultPolicy | None = None,
         proposal_policy: ProposalPolicy | None = None,
+        preserve_default_until_regret_update: bool = False,
         regret_discount_iterations: int = 0,
         average_warmup_iterations: int = 0,
         max_nodes_per_iteration: int | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if type(preserve_default_until_regret_update) is not bool:
+            raise ValueError("preserve_default_until_regret_update must be boolean")
         for name, value in (("regret_discount_iterations", regret_discount_iterations),
                             ("average_warmup_iterations", average_warmup_iterations)):
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
@@ -190,6 +197,7 @@ class ExternalSamplingCFR:
         self.root_sampler = root_sampler
         self.rng = random.Random(seed)
         self.default_policy = default_policy
+        self.preserve_default_until_regret_update = preserve_default_until_regret_update
         self.proposal_policy = proposal_policy
         self.regret_discount_iterations = regret_discount_iterations
         self.average_warmup_iterations = average_warmup_iterations
@@ -235,8 +243,12 @@ class ExternalSamplingCFR:
         node = self._nodes.get(information_key)
         if node is not None:
             self._validate_actions(node.actions, actions)
-        probabilities = (_regret_matching(node.regrets) if node is not None
-                         else (1.0 / len(actions),) * len(actions))
+        if (node is not None and self.preserve_default_until_regret_update
+                and node.regret_updates == 0 and node.initial_policy is not None):
+            probabilities = node.initial_policy
+        else:
+            probabilities = (_regret_matching(node.regrets) if node is not None
+                             else (1.0 / len(actions),) * len(actions))
         return dict(zip(actions, probabilities))
 
     @staticmethod
@@ -266,7 +278,11 @@ class ExternalSamplingCFR:
         if existing is not None:
             return existing
         if committed is not None:
-            policy = _regret_matching(committed.regrets)
+            if (self.preserve_default_until_regret_update
+                    and committed.regret_updates == 0 and committed.initial_policy is not None):
+                policy = committed.initial_policy
+            else:
+                policy = _regret_matching(committed.regrets)
         elif self.default_policy is not None:
             policy = _distribution(actions, self.default_policy(state))
         else:
@@ -359,7 +375,8 @@ class ExternalSamplingCFR:
             node = self._nodes.get(key)
             if node is None:
                 node = _Node(entry.player, entry.actions, [0.0] * len(entry.actions),
-                             [0.0] * len(entry.actions))
+                             [0.0] * len(entry.actions),
+                             initial_policy=entry.policy if self.default_policy is not None else None)
                 self._nodes[key] = node
             for index in range(len(entry.actions)):
                 node.regrets[index] += entry.regrets[index]
