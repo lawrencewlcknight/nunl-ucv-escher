@@ -10,7 +10,8 @@ import tempfile
 import threading
 import time
 
-from .advanced_slumbot import (EXPERIMENT, empty_decision_timing,
+from .advanced_slumbot import (DECISION_FINISH_RESERVE_SECONDS, DECISION_LIMIT_SECONDS,
+    EXPERIMENT, empty_decision_timing,
     experiment_design, search_configuration)
 from .benchmark_sources import benchmark_profile
 from .p128_benchmark_cloud import download_policy
@@ -152,6 +153,8 @@ def run_worker(workspace, source_uri, output_uri, *, workers=1, max_hours=96., t
     with publication(workspace, output_uri) as (output, status, stage):
         status.update(workers=workers, torch_threads=1, task_max_hours=task_max_hours,
             benchmark_max_hours=max_hours, design=BENCHMARK_DESIGN,
+            decision_limit_seconds=DECISION_LIMIT_SECONDS,
+            decision_finish_reserve_seconds=DECISION_FINISH_RESERVE_SECONDS,
             search_configuration=search_configuration())
         root = download_policy(source_uri, Path(workspace) / "policy", policy_hours=368)
         verification = dict(status="VERIFIED", verified_unix=time.time(),

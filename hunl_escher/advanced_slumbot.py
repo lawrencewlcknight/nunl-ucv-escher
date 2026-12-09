@@ -20,8 +20,10 @@ from .slumbot_search_policy import OPPONENT_ACTION_MODEL, SlumbotSearchPolicy
 EXPERIMENT = "hunl_p368_advanced_search_slumbot_v1"
 BENCHMARK_SECONDS = 96 * 3600
 ACTION_SEED = 3687901
-DECISION_LIMIT_SECONDS = 30.
-DECISION_FINISH_RESERVE_SECONDS = 1.
+# Search yields to P368 at 30s; allow fallback and commitment to finish before
+# the separate 45s experiment-wide guard rejects an unsent action.
+DECISION_LIMIT_SECONDS = 45.
+DECISION_FINISH_RESERVE_SECONDS = 15.
 
 
 def search_configuration():
@@ -70,7 +72,7 @@ def experiment_design():
         decision_finish_reserve_seconds=DECISION_FINISH_RESERVE_SECONDS,
         decision_timing_scope="all algorithm decision attempts, including errors and unresolved hands; excludes HTTP and report I/O",
         completed_decision_timing_scope="algorithm decisions through the last completed hand",
-        decision_time_limit_policy="29s cooperative deadline from choose entry; commit blueprint fallback; reject any action whose measured choose time reaches 30s",
+        decision_time_limit_policy="30s cooperative deadline from choose entry; commit P368 blueprint fallback and continue; reject any action whose measured choose time reaches 45s",
         search_diagnostics_scope="all attempted decisions, including any unresolved final hand",
         completed_search_diagnostics_scope="completed hands only; same sample as hand_results.jsonl",
         opponent_action_model=OPPONENT_ACTION_MODEL,
@@ -142,7 +144,7 @@ class AdvancedSearchAgent(Agent):
                 self.on_decision(dict(ordinal=ordinal, elapsed_seconds=elapsed,
                     street=view.street, outcome=outcome, over_limit=over_limit))
             if reject:
-                raise DecisionTimeLimitExceeded("Algorithm decision reached the 30-second limit; action was not submitted")
+                raise DecisionTimeLimitExceeded("Algorithm decision reached the 45-second limit; action was not submitted")
 
 
 def run_benchmark(experiment, output, *, max_seconds=BENCHMARK_SECONDS, seed=ACTION_SEED,

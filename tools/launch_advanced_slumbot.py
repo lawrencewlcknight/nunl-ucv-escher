@@ -18,7 +18,7 @@ from hunl_escher.advanced_slumbot_cloud import (ANALYTICS_FILES, AUDIT_FILES,
 from batch_runtime import bootstrap, job_spec
 from launch_learning_check import source_archive
 
-RUNTIME_REVISION = 2
+RUNTIME_REVISION = 3
 BATCH_PATH = 'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"'
 
 
@@ -111,8 +111,8 @@ def build_bundle(output, *, run_name, project="clever-overview-399515", region="
                  service_account="fhp-escher-runner@clever-overview-399515.iam.gserviceaccount.com"):
     plan = dict(**fixed_contract(), project=project, region=region, service_account=service_account,
         job_name=run_name, uri=bucket.rstrip("/") + "/" + run_name, source_sha256="0" * 64,
-        interpretation="Fixed 8000-hand private anonymous Slumbot benchmark of frozen P368 with advanced turn/river search, a 29-second cooperative search deadline and 30-second total decision ceiling. Raw bb/100 and two-sided 95% interval. Historical P368 comparison is descriptive, not paired causal evidence.",
-        runtime_rationale="A prior 60-second-search configuration measured 22.4 seconds per hand, about 50 CPU hours for 8000 hands before HTTP overhead. This 29-second-search configuration has not been timed at scale; retain the 96h benchmark cap inside a 100h task cap without assuming linear speedup.",
+        interpretation="Fixed 8000-hand private anonymous Slumbot benchmark of frozen P368 with advanced turn/river search, a 30-second cooperative blueprint-fallback deadline and 45-second total decision stop threshold. Raw bb/100 and two-sided 95% interval. Historical P368 comparison is descriptive, not paired causal evidence.",
+        runtime_rationale="A prior 60-second-search configuration measured 22.4 seconds per hand, about 50 CPU hours for 8000 hands before HTTP overhead. This 30-second-search configuration has not been timed at scale; retain the 96h benchmark cap inside a 100h task cap without assuming linear speedup.",
         cleanup="Batch releases worker resources. Private reports and audit journal persist in Cloud Storage. No automatic retries or chat monitor.")
     validate_plan(plan)
     output = Path(output).resolve()

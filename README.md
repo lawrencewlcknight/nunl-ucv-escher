@@ -327,8 +327,9 @@ is involved.
 
 The separate [P368 advanced-search Slumbot experiment](docs/P368_ADVANCED_SLUMBOT_BATCH.md)
 plays 8,000 private hands with no pilot using the same frozen P368 plus advanced
-turn/river search. It uses a 30-second full decision ceiling with a 29-second
-cooperative search deadline, preserving maturity gates and blueprint fallback.
+turn/river search. At a 30-second cooperative decision deadline it falls back to
+P368 and continues playing; a measured decision reaching 45 seconds stops the
+benchmark before its action is sent. Existing search maturity gates are preserved.
 It records mean, median, minimum and maximum decision times and explicitly
 models opponent bets outside the policy menu while retaining their exact amounts
 in the game history. A single session

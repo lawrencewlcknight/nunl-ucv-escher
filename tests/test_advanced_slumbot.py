@@ -73,8 +73,9 @@ def test_offline_smoke_preserves_frozen_design_and_compact_results(
     assert report['seed'] == 3687901 and report['main_action_seed'] == 3687902
     assert report['search_config'] == advanced.search_configuration()
     assert report['search_config']['seed'] == 20261206
-    assert report['search_config']['max_decision_seconds'] == 29
-    assert report['decision_limit_seconds'] == 30
+    assert report['search_config']['max_decision_seconds'] == 30
+    assert report['decision_limit_seconds'] == 45
+    assert report['decision_finish_reserve_seconds'] == 15
     assert not report['search_config']['early_search_enabled']
     assert report['primary_metric'] == 'raw_bb'
     assert report['private_slumbot_session'] and report['concurrent_hands'] == 1
@@ -408,7 +409,7 @@ def test_decision_timing_covers_all_streets_and_sampling_but_excludes_callback_i
     assert agent.hand_decision_timing() == advanced.empty_decision_timing()
     empty = agent.decision_timing()
     assert empty['count'] == empty['returned_count'] == empty['failed_count'] == 0
-    assert empty['limit_seconds'] == 30
+    assert empty['limit_seconds'] == 45
     assert all(empty[key] is None for key in
                ('mean_seconds', 'median_seconds', 'min_seconds', 'max_seconds'))
     clock, durations, events = [100.], iter((1., 3., 2., 10.)), []
@@ -417,7 +418,7 @@ def test_decision_timing_covers_all_streets_and_sampling_but_excludes_callback_i
     def probabilities(view):
         # All belief/range/search/commit work happens inside this call. The
         # final quarter-second is action sampling, also inside the decision.
-        assert agent.policy.decision_deadline == clock[0] + 29.
+        assert agent.policy.decision_deadline == clock[0] + 30.
         clock[0] += next(durations) - .25
         return {1: 1.}
 
@@ -438,7 +439,7 @@ def test_decision_timing_covers_all_streets_and_sampling_but_excludes_callback_i
     timing = agent.decision_timing()
     assert timing == dict(count=4, mean_seconds=4., median_seconds=2.5,
                          min_seconds=1., max_seconds=10., over_limit_count=0,
-                         returned_count=4, failed_count=0, limit_seconds=30.)
+                         returned_count=4, failed_count=0, limit_seconds=45.)
     assert agent.hand_decision_timing() == timing
     assert [r['elapsed_seconds'] for r in events] == [1., 3., 2., 10.]
     assert [r['street'] for r in events] == list(range(4))
@@ -451,7 +452,91 @@ def test_decision_timing_covers_all_streets_and_sampling_but_excludes_callback_i
     assert agent.decision_timing()['count'] == 4
 
 
-@pytest.mark.parametrize('elapsed', [30., 30.25])
+@pytest.mark.parametrize('elapsed', [30., 30.25, 44.99])
+def test_search_timeout_returns_committed_p368_fallback_below_stop_limit(
+        policy, monkeypatch, elapsed):
+    from hunl_escher.modicum import public_context
+    from test_advanced_search import position
+
+    agent = advanced.AdvancedSearchAgent(checkpoint=policy / 'P368.pkl')
+    view = position(3).decision_view()
+    expected = agent.policy.blueprint.action_probabilities_from_view(view)
+    clock, sampled, events = [0.], [], []
+    monkeypatch.setattr(advanced.time, 'monotonic', lambda: clock[0])
+
+    def late_search(view, public, reach, blueprint, deadline):
+        assert deadline == 30.
+        clock[0] = elapsed  # Simulate a native operation reaching the deadline.
+        return {index: {action: float(action == 1) for action in prior}
+                for index, prior in blueprint.items()}, True
+
+    def sample(indices, *, p):
+        sampled.append(dict(zip(indices, p)))
+        return indices[0]
+
+    monkeypatch.setattr(agent.policy, '_late', late_search)
+    agent.rng = SimpleNamespace(choice=sample)
+    agent.on_decision = events.append
+    assert agent.choose(view) in expected
+    assert sampled[0] == pytest.approx(expected)
+    committed = agent.policy.beliefs.committed_policies[public_context(view)]
+    assert dict(committed[tuple(sorted(view.hole_cards))]) == pytest.approx(expected)
+    assert agent.policy.last_rows is None
+    assert agent.diagnostics()['fallback_decisions'] == 1
+    assert agent.diagnostics()['stop_finalization_time_limit'] == 1
+    assert agent.decision_timing()['returned_count'] == 1
+    assert agent.decision_timing()['over_limit_count'] == 0
+    assert events[0]['outcome'] == 'returned' and not events[0]['over_limit']
+    assert agent.policy.decision_deadline is None
+
+
+def test_runner_continues_after_30_second_fallbacks(policy, tmp_path, monkeypatch):
+    clock, agents = [1000.], []
+    monkeypatch.setattr(advanced.time, 'monotonic', lambda: clock[0])
+    original_init = advanced.AdvancedSearchAgent.__init__
+
+    def initialize(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        agents.append(self)
+        original_fallback = self.policy.oracle.probabilities
+
+        # Mandatory P368 inference overruns the search deadline. Optional
+        # search must be skipped and the fallback still sent to the server.
+        def slow_fallback(view):
+            result = original_fallback(view)
+            clock[0] += 31.
+            return result
+
+        def unexpected_search(*args, **kwargs):
+            raise AssertionError('Search must not start after the soft deadline')
+
+        # reset_hand installs a fresh oracle for each hand.
+        original_reset = self.policy.reset_hand
+        def reset_hand():
+            nonlocal original_fallback
+            original_reset()
+            original_fallback = self.policy.oracle.probabilities
+            monkeypatch.setattr(self.policy.oracle, 'probabilities', slow_fallback)
+        monkeypatch.setattr(self.policy, 'reset_hand', reset_hand)
+        monkeypatch.setattr(self.policy.oracle, 'probabilities', slow_fallback)
+        monkeypatch.setattr(self.policy, '_late', unexpected_search)
+
+    monkeypatch.setattr(advanced.AdvancedSearchAgent, '__init__', initialize)
+    output, server = tmp_path / 'fallback-continue', MockServer('slumbot')
+    report = advanced.run_benchmark(policy, output, smoke=True, client_factory=factory(server))
+    assert report['status'] == 'COMPLETE'
+    assert report['completed_confirmation_hands'] == report['fresh_hand_attempts'] == server.number == 8
+    timing = report['decision_timing']
+    assert timing['count'] == timing['returned_count'] > 0
+    assert timing['failed_count'] == timing['over_limit_count'] == 0
+    assert timing['min_seconds'] == timing['max_seconds'] == 31.
+    assert len([r for r in server.requests if r[1].endswith('/act')]) == timing['count']
+    assert report['completed_decision_timing'] == timing
+    assert not report['unresolved_hand_attempt']
+    assert len(read_results(output)) == 8
+
+
+@pytest.mark.parametrize('elapsed', [45., 45.25])
 def test_decision_limit_records_failed_attempt_and_rejects_late_action(
         policy, monkeypatch, elapsed):
     agent = advanced.AdvancedSearchAgent(checkpoint=policy / 'P368.pkl')
@@ -459,7 +544,7 @@ def test_decision_limit_records_failed_attempt_and_rejects_late_action(
     monkeypatch.setattr(advanced.time, 'monotonic', lambda: clock[0])
 
     def slow(view):
-        assert agent.policy.decision_deadline == 29.
+        assert agent.policy.decision_deadline == 30.
         clock[0] = elapsed
         return {1: 1.}
 
@@ -498,7 +583,7 @@ def test_failed_search_attempt_is_timed_and_deadline_cleared(policy, monkeypatch
     assert events[0]['outcome'] == outcome and not events[0]['over_limit']
 
 
-def test_runner_stops_on_30_second_decision_without_posting_or_replacing_hand(
+def test_runner_stops_on_45_second_decision_without_posting_or_replacing_hand(
         policy, tmp_path, monkeypatch):
     original_choose = advanced.AdvancedSearchAgent.choose
     agents = []
@@ -511,7 +596,7 @@ def test_runner_stops_on_30_second_decision_without_posting_or_replacing_hand(
             patch.setattr(advanced.time, 'monotonic', lambda: clock[0])
 
             def probabilities(view):
-                clock[0] += 30.
+                clock[0] += 45.
                 return {1: 1.}
 
             patch.setattr(self.policy, 'action_probabilities_from_view', probabilities)
@@ -526,11 +611,11 @@ def test_runner_stops_on_30_second_decision_without_posting_or_replacing_hand(
     assert not any(path.endswith('/act') for _, path, _ in server.requests)
     assert report['decision_timing'] == agents[0].decision_timing()
     assert report['decision_timing']['count'] == report['decision_timing']['over_limit_count'] == 1
-    assert report['decision_timing']['max_seconds'] == 30.
+    assert report['decision_timing']['max_seconds'] == 45.
     assert report['completed_decision_timing'] == advanced.empty_decision_timing()
     rows = [json.loads(line) for line in (output / 'decision_times.jsonl').read_text().splitlines()]
     assert len(rows) == 1 and rows[0]['outcome'] == 'decision_limit_exceeded'
-    assert rows[0]['over_limit'] and rows[0]['elapsed_seconds'] == 30.
+    assert rows[0]['over_limit'] and rows[0]['elapsed_seconds'] == 45.
     assert read_results(output) == []
     assert json.loads((output / 'report.json').read_text()) == report
 

@@ -58,10 +58,10 @@ def test_offline_bundle_has_exact_resources_private_no_pilot_design_and_hashes(t
     assert plan["benchmark_design"]["session_count"] == plan["workers"] == plan["torch_threads"] == 1
     assert plan["benchmark_design"]["private_slumbot_session"] is True
     assert plan["benchmark_design"]["anonymous_session"] is True
-    assert plan["search_configuration"] == asdict(AdvancedSearchConfig(max_decision_seconds=29.))
-    assert plan["runtime_revision"] == 2
-    assert plan["decision_limit_seconds"] == 30
-    assert plan["decision_finish_reserve_seconds"] == 1
+    assert plan["search_configuration"] == asdict(AdvancedSearchConfig(max_decision_seconds=30.))
+    assert plan["runtime_revision"] == 3
+    assert plan["decision_limit_seconds"] == 45
+    assert plan["decision_finish_reserve_seconds"] == 15
     assert plan["search_configuration"]["seed"] == 20261206
     assert plan["policy_design"]["opponent_action_model"] == "log1p_raise_increment_over_public_pot_v1"
     assert plan["download_files"] == list(cloud.ANALYTICS_FILES)
@@ -104,7 +104,7 @@ def test_shell_parses_and_existing_local_bundle_cannot_be_replaced(launcher, pre
 
 
 @pytest.mark.parametrize("key,value", [("machine", "c4-standard-8"), ("workers", 2),
-    ("task_max_hours", 24), ("benchmark_max_hours", 24), ("runtime_revision", 1),
+    ("task_max_hours", 24), ("benchmark_max_hours", 24), ("runtime_revision", 2),
     ("decision_limit_seconds", 60), ("decision_finish_reserve_seconds", 0),
     ("memory_mib", 32000), ("max_retry_count", 1), ("expected_policy_sha256", "0" * 64),
     ("download_files", ["P368.pkl"]), ("provisioning_model", "SPOT")])

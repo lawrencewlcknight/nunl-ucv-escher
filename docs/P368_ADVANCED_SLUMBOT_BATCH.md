@@ -1,8 +1,8 @@
 # P368 advanced search against Slumbot
 
 This independent Google Cloud Batch benchmark plays the frozen P368 average
-policy with advanced search against Slumbot and a 30-second total decision
-ceiling. Preflop and
+policy with advanced search against Slumbot, a 30-second cooperative P368
+fallback deadline and a 45-second measured decision stop threshold. Preflop and
 flop use the frozen blueprint; turn and river can use search when its existing
 iteration, board-coverage and river-certificate checks permit it. Preparation
 does not train, refit, call the live poker API, upload a bundle or launch paid
@@ -14,8 +14,9 @@ compute. No chat monitor or recurring automation is created.
 | Confirmation / total fresh-hand cap | 8,000 / 8,000 |
 | Pilot / separate live smoke | None |
 | Session | One private, anonymous, serial session; no leaderboard login |
-| Search | Existing advanced-search settings, with `max_decision_seconds=29` |
-| Total decision ceiling / finish reserve | 30 seconds / 1 second |
+| Search | Existing advanced-search settings, with `max_decision_seconds=30` |
+| Cooperative P368 fallback / experiment stop threshold | 30 seconds / 45 seconds |
+| Finish reserve after fallback deadline | 15 seconds |
 | Search seed | `20261206` |
 | Run seed / main-phase action seed | `3687901` / `3687902`, preserving the existing phase offset |
 | Worker | `c4-standard-4`, four vCPUs, one benchmark worker and one Torch thread |
@@ -35,7 +36,7 @@ score. The inherited client uses a 180-second request timeout and at least
 
 A previous search run with the original 60-second search allowance measured
 about 22.4 seconds per hand. At that rate, 8,000 hands require about 50 CPU hours
-before HTTP time. The new 29-second internal allowance has not been measured at
+before HTTP time. The new 30-second internal allowance has not been measured at
 scale, and its runtime need not halve. The 96-hour benchmark allowance remains
 unchanged; it does not guarantee completion. Setup
 time counts against the 100-hour Batch cap, and the worker reduces its available
@@ -44,12 +45,16 @@ benchmark time when needed to keep the 900-second publication reserve.
 The timer starts at `Agent.choose`, before public-belief and private-hand range
 updates. It includes search, committing the strategy used for later range
 updates and sampling the final action. HTTP requests, server thinking time and
-report/journal writes are excluded. The internal deadline is 29 seconds from
-that same start, leaving one second to finish or commit a consistent blueprint
-fallback. This is a cooperative deadline in Python/NumPy, not a hard real-time
-guarantee: if the measured full decision reaches 30 seconds, the runner records
-a limit breach and stops before sending the action POST. Such a hand remains
-explicitly unresolved; it is never silently dropped or replaced.
+report/journal writes are excluded. The internal deadline is 30 seconds from
+that same start. If it is reached, the policy discards the unfinished search and
+commits the frozen P368 fallback for that decision; play continues after the
+fallback action is returned. The remaining 15 seconds allow the solver to
+unwind, commit the consistent fallback and sample its action. These are
+cooperative deadlines in Python/NumPy, not hard real-time interruption: a native
+operation can return after the deadline. If the measured full decision reaches
+45 seconds, the runner records a limit breach and stops the entire benchmark
+before sending the action POST. Such a hand remains explicitly unresolved; it
+is never silently dropped or replaced.
 
 ## Policy and opponent-history handling
 
@@ -100,7 +105,7 @@ to be checked without
 downloading the detailed action audit.
 
 Full decision latency is reported in `decision_timing`: count, mean, median,
-minimum and maximum seconds, plus the number reaching the 30-second limit and
+minimum and maximum seconds, plus the number reaching the 45-second stop threshold and
 separate counts of returned and failed decisions.
 Here median means the middle observed decision time (the average of the two
 middle times for an even sample). It includes failed or interrupted decision
@@ -154,11 +159,14 @@ python3 tools/launch_advanced_slumbot.py \
 ```
 
 Review `launch.json`, `job.json` and `run.sh` in that directory. The plan fixes the
-entire search configuration, 30-second decision ceiling, 8,000-attempt cap,
+entire search configuration, 30-second fallback deadline, 45-second decision
+stop threshold, 8,000-attempt cap,
 zero pilot, source hashes,
 runtime resources and download allowlist. Its source archive and job hashes are
-recorded, and a plan hash protects the remaining metadata. Preparation requires
-a new local directory.
+recorded, and a plan hash protects the remaining metadata. Runtime revision 3
+encodes these revised deadlines; older prepared bundles are rejected and must
+be recreated before submission. Preparation requires a new local directory.
+Changing a local bundle does not alter an already submitted Batch job.
 
 Only the following separate command uploads and submits the paid job:
 

@@ -128,12 +128,12 @@ def test_worker_preserves_no_pilot_design_and_reduces_budget_for_setup(worker, m
     report = dict(status="INCOMPLETE_TIME_LIMIT", completed_confirmation_hands=2300,
         completed_pilot_hands=0, fresh_hand_attempts=2300,
         search_diagnostics={"searched_decisions": 900}, estimate={"mean_bb100": 12.},
-        decision_timing=dict(count=3, mean_seconds=10.5, median_seconds=1., min_seconds=.1,
-            max_seconds=30.4, over_limit_count=1, returned_count=2, failed_count=1,
-            limit_seconds=30.),
+        decision_timing=dict(count=3, mean_seconds=15.5, median_seconds=1., min_seconds=.1,
+            max_seconds=45.4, over_limit_count=1, returned_count=2, failed_count=1,
+            limit_seconds=45.),
         completed_decision_timing=dict(count=2, mean_seconds=.55, median_seconds=.55,
             min_seconds=.1, max_seconds=1., over_limit_count=0, returned_count=2,
-            failed_count=0, limit_seconds=30.))
+            failed_count=0, limit_seconds=45.))
     def benchmark(root, output, **kwargs):
         assert root == worker[0] / "policy"
         assert kwargs == dict(max_seconds=93.75 * 3600)
@@ -147,7 +147,9 @@ def test_worker_preserves_no_pilot_design_and_reduces_budget_for_setup(worker, m
     assert status["design"]["pilot_hands"] == 0
     assert status["design"]["confirmation_hands"] == status["design"]["total_hand_cap"] == 8000
     assert status["search_configuration"]["seed"] == 20261206
-    assert status["search_configuration"]["max_decision_seconds"] == 29
+    assert status["search_configuration"]["max_decision_seconds"] == 30
+    assert status["decision_limit_seconds"] == 45
+    assert status["decision_finish_reserve_seconds"] == 15
     verification = json.loads((worker[0] / "results/source_verification.json").read_text())
     assert verification["policy_sha256"] == cloud.benchmark_profile(368)["policy_sha256"]
     assert verification["outer_iteration"] == 17331
