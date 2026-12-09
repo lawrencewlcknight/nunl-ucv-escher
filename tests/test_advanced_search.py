@@ -230,6 +230,104 @@ def test_default_early_streets_play_blueprint_without_search_preprocessing(monke
     np.testing.assert_allclose(agent.beliefs.likelihood(state.decision_view(), 1), result[1])
 
 
+@pytest.mark.parametrize('delayed_stage', ['observe', 'fallback'])
+def test_external_deadline_includes_observation_and_blueprint_fallback(monkeypatch, delayed_stage):
+    state = position(3)
+    policy = AdvancedSearchPolicy(state.get_game(), Uniform())
+    now = [100.]
+    monkeypatch.setattr('hunl_escher.advanced_search.time.monotonic', lambda: now[0])
+    owner, method = ((policy.beliefs, 'observe') if delayed_stage == 'observe'
+                     else (policy.oracle, 'probabilities'))
+    original = getattr(owner, method)
+    def delayed(view):
+        result = original(view)
+        now[0] = 103.
+        return result
+    monkeypatch.setattr(owner, method, delayed)
+    def unnecessary_range_work(*args):
+        raise AssertionError('Expired caller budget must skip optional range/search work')
+    monkeypatch.setattr(policy.beliefs, 'at', unnecessary_range_work)
+    view = state.decision_view()
+    result = policy.action_probabilities_from_view(view, decision_deadline=102.)
+    assert result == Uniform().action_probabilities_from_view(view)
+    assert policy.config.max_decision_seconds == 60.
+    assert policy.oracle.deadline is None
+    assert policy.diagnostics()['stop_preprocessing_time_limit'] == 1
+    assert policy.diagnostics()['fallback_decisions'] == 1
+    assert dict(policy.beliefs.committed_policies[public_context(view)][tuple(sorted(view.hole_cards))]) == result
+
+
+@pytest.mark.parametrize('external,expected', [(None, 105.), (110., 105.), (103., 103.)])
+def test_external_deadline_only_shortens_the_configured_search_budget(monkeypatch, external, expected):
+    state = position(3)
+    policy = AdvancedSearchPolicy(state.get_game(), Uniform(), AdvancedSearchConfig(max_decision_seconds=5.))
+    monkeypatch.setattr('hunl_escher.advanced_search.time.monotonic', lambda: 100.)
+    deadlines = []
+    def solve(view, public, reach, blueprint, deadline):
+        deadlines.append((deadline, policy.oracle.deadline))
+        return blueprint, False
+    monkeypatch.setattr(policy, '_late', solve)
+    policy.action_probabilities_from_view(state.decision_view(), decision_deadline=external)
+    assert deadlines == [(expected, expected)]
+
+
+@pytest.mark.parametrize('delayed_stage', ['rows', 'commit'])
+def test_late_finalization_recommits_fallback_without_rewriting_past(monkeypatch, delayed_stage):
+    state = position(1)
+    policy = AdvancedSearchPolicy(state.get_game(), Uniform())
+    previous_view = state.decision_view()
+    policy.action_probabilities_from_view(previous_view)
+    previous_context = public_context(previous_view)
+    previous_snapshot = policy.beliefs.committed_policies[previous_context]
+    previous_likelihood = policy.beliefs.likelihood(previous_view, 1).copy()
+    state.apply_action(1)
+    state.apply_action(1)
+    state.apply_action(27)
+    view = state.decision_view()
+    assert view.actor == previous_view.actor and view.street == 2
+
+    now = [100.]
+    monkeypatch.setattr('hunl_escher.advanced_search.time.monotonic', lambda: now[0])
+    def solve(view, public, reach, blueprint, deadline):
+        learned = {index: {action: float(action == 1) for action in prior}
+                   for index, prior in blueprint.items()}
+        if delayed_stage == 'rows':
+            now[0] = 103.
+        return learned, True
+    monkeypatch.setattr(policy, '_late', solve)
+    original_commit = policy.beliefs.commit_rows
+    def commit(view, rows, actual):
+        original_commit(view, rows, actual)
+        if delayed_stage == 'commit' and rows is not None:
+            now[0] = 103.
+    monkeypatch.setattr(policy.beliefs, 'commit_rows', commit)
+
+    result = policy.action_probabilities_from_view(view, decision_deadline=102.)
+    assert result == Uniform().action_probabilities_from_view(view)
+    assert policy.last_rows is None and policy.oracle.deadline is None
+    assert policy.diagnostics()['stop_finalization_time_limit'] == 1
+    assert policy.diagnostics()['fallback_decisions'] == 1
+    assert not policy.diagnostics().get('searched_decisions')
+    actual_hand = tuple(sorted(view.hole_cards))
+    assert dict(policy.beliefs.committed_policies[public_context(view)][actual_hand]) == result
+    likelihood = policy.beliefs.likelihood(view, 1)
+    valid = ~np.isin(HAND_ARRAY, view.board_cards).any(axis=1)
+    np.testing.assert_allclose(likelihood[valid], result[1])
+    assert policy.beliefs.observed_policies[previous_context] is previous_snapshot
+    np.testing.assert_array_equal(policy.beliefs.likelihood(previous_view, 1), previous_likelihood)
+    with pytest.raises(ValueError, match='rewrite'):
+        policy.beliefs.commit_rows(previous_view, None, result)
+
+
+@pytest.mark.parametrize('deadline', [float('nan'), float('inf'), -float('inf')])
+def test_external_deadline_must_be_finite_before_any_policy_mutation(deadline):
+    state = position()
+    policy = AdvancedSearchPolicy(state.get_game(), Uniform())
+    with pytest.raises(ValueError, match='finite'):
+        policy.action_probabilities_from_view(state.decision_view(), decision_deadline=deadline)
+    assert policy.diagnostics() == {} and not policy.beliefs.committed_policies
+
+
 @pytest.mark.parametrize('certificate,reason', [
     (None, 'river_rejected_certificate_timeout'),
     ({'search_nash_conv_bb': 1., 'blueprint_nash_conv_bb': .1}, 'river_rejected_nash_conv'),

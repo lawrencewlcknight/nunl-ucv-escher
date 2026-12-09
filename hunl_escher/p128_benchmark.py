@@ -63,8 +63,9 @@ class HandBudget:
     No uncertain POST is replaced by a fresh hand. GTO's documented engine-busy
     retries remain internal to its transport; they retry the same request only.
     """
-    def __init__(self, client, maximum):
+    def __init__(self, client, maximum, on_reserve=None):
         self.client, self.maximum, self.attempted = client, maximum, 0
+        self.on_reserve = on_reserve
 
     def __getattr__(self, name):
         return getattr(self.client, name)
@@ -73,11 +74,17 @@ class HandBudget:
         if self.attempted >= self.maximum:
             raise ProtocolError("Fresh hand budget exhausted")
         self.attempted += 1
+        if self.on_reserve is not None:
+            self.on_reserve(self.attempted)
         return self.client.new_hand()
 
 
 def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
-                  preflight=False, smoke=False, client_factory=None, policy_hours=128):
+                  preflight=False, smoke=False, client_factory=None, policy_hours=128,
+                  advanced_search=False):
+    if type(advanced_search) is not bool or (advanced_search and
+            (provider != "slumbot" or policy_hours != 368)):
+        raise ValueError("Advanced search requires the pinned P368 Slumbot benchmark")
     profile = benchmark_profile(policy_hours)
     label = profile['label']
     if provider not in profile['counts']:
@@ -104,13 +111,33 @@ def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
         implementation_sha256={name: sha256_file(Path(__file__).with_name(name))
             for name in ("p128_benchmark.py", "benchmark_sources.py", "continuation_sources.py",
                          "gtow_p32.py", "api.py", "remote.py", "play.py", "benchmark.py")})
+    if advanced_search:
+        from .advanced_slumbot import experiment_design
+        design.update(experiment_design())
+        for name in ("advanced_slumbot.py", "slumbot_search_policy.py", "advanced_search.py",
+                     "range_search.py", "modicum.py", "search_cfr.py", "game.py"):
+            design["implementation_sha256"][name] = sha256_file(Path(__file__).with_name(name))
     write_json(output / "design.json", design)
     report = dict(status="STARTING", **design, scores={"pilot": [], "main": []},
                   raw={"pilot": [], "main": []}, version_checks=[], estimate=None,
                   raw_estimate=None, opponent_version_verified=False)
+    if advanced_search:
+        from .advanced_slumbot import empty_decision_timing
+        report["decision_timing"] = empty_decision_timing()
+        report["completed_decision_timing"] = empty_decision_timing()
     write_json(output / "report.json", report)
     journal = Journal(output / "hands.jsonl")
+    results = Journal(output / "hand_results.jsonl") if advanced_search else None
+    decision_results = Journal(output / "decision_times.jsonl") if advanced_search else None
+    started = time.monotonic()
     deadline = time.monotonic() + max_seconds
+
+    def reserve_hand(attempted):
+        # Publish the reservation before the mutating request. After a hard
+        # interruption, a snapshot must not imply the last hand was settled.
+        report.update(fresh_hand_attempts=attempted, unresolved_hand_attempt=True,
+                      completed_confirmation_hands=len(report["scores"]["main"]))
+        write_json(output / "report.json", report)
 
     def check_version(client):
         if provider != "gtow":
@@ -124,13 +151,23 @@ def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
         if len(known) > 1:
             raise ProtocolError("Opponent engine version changed")
 
-    client = None
+    client = agent = None
     hand_in_flight = False
     completed_ids = set()
     try:
         import torch
         torch.set_num_threads(1)
-        agent = Agent(**spec, seed=seed)
+        if advanced_search:
+            from .advanced_slumbot import AdvancedSearchAgent
+            agent = AdvancedSearchAgent(**spec, seed=seed, deadline=deadline)
+            def record_decision(record):
+                current = getattr(client, "current", None)
+                decision_results.write("decision_result", **record,
+                    phase=phase, hand_ordinal=ordinal,
+                    hand_id=None if current is None else current.hand_id)
+            agent.on_decision = record_decision
+        else:
+            agent = Agent(**spec, seed=seed)
         if agent.checkpoint_hash != identity["policy_sha256"]:
             raise ValueError("Policy changed after verification")
         client = (client_factory or benchmark_client)(provider, agent.action_menu)
@@ -142,7 +179,8 @@ def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
         pending = client._in_progress() if provider == "gtow" else []
         report["excluded_existing_hand_ids"] = [parse_gtow(p, agent.action_menu).hand_id for p in pending]
         completed_ids.update(report["excluded_existing_hand_ids"])
-        client = HandBudget(client, pilot_count + main_count)
+        client = HandBudget(client, pilot_count + main_count,
+                            on_reserve=reserve_hand if advanced_search else None)
         check_version(client)
         journal.write("policy", **identity, seed=seed, action_menu=list(agent.action_menu))
         if preflight:
@@ -157,6 +195,12 @@ def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
             for ordinal in range(count):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Benchmark wall budget exhausted")
+                if advanced_search:
+                    # Explicit reset also covers consecutive deals with identical
+                    # cards/history. Beliefs must never leak between server hands.
+                    agent.reset_hand()
+                    before = agent.diagnostics()
+                hand_started = time.monotonic()
                 hand_in_flight = True
                 score, raw = collect_hand(client, agent, journal, phase, label, ordinal)
                 if not math.isfinite(score) or not math.isfinite(raw):
@@ -168,10 +212,25 @@ def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
                 report["scores"][phase].append(score)
                 report["raw"][phase].append(raw)
                 hand_in_flight = False
+                if advanced_search:
+                    diagnostics = agent.diagnostics()
+                    delta = {key: value - before.get(key, 0.) for key, value in diagnostics.items()}
+                    report["search_diagnostics"] = diagnostics
+                    report["completed_search_diagnostics"] = diagnostics
+                    report["decision_timing"] = agent.decision_timing()
+                    report["completed_decision_timing"] = agent.decision_timing()
+                    report["unresolved_hand_attempt"] = False
+                    results.write("hand_result", ordinal=ordinal, hand_id=hand_id,
+                        hero=client.current.hero, raw_bb=raw,
+                        wall_seconds=time.monotonic() - hand_started, search_diagnostics=delta,
+                        decision_timing=agent.hand_decision_timing())
                 if (ordinal + 1) % 100 == 0:
                     check_version(client)
-                if (ordinal + 1) % 25 == 0:
+                if advanced_search or (ordinal + 1) % 25 == 0:
                     report["fresh_hand_attempts"] = client.attempted
+                    if advanced_search:
+                        report["completed_confirmation_hands"] = len(report["scores"]["main"])
+                        report["wall_seconds"] = time.monotonic() - started
                     write_json(output / "report.json", report)
             check_version(client)
             if phase == "pilot":
@@ -185,6 +244,10 @@ def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
         report.update(status="INCOMPLETE_PROVIDER_ERROR", error_type=type(exc).__name__, reason=str(exc))
     except (ProtocolError, ValueError, RuntimeError) as exc:
         report.update(status="EVALUATION_ERROR", error_type=type(exc).__name__)
+        if advanced_search:
+            from .advanced_slumbot import DecisionTimeLimitExceeded
+            if isinstance(exc, DecisionTimeLimitExceeded):
+                report.update(status="INCOMPLETE_DECISION_TIME_LIMIT", reason=str(exc))
         if isinstance(exc, ProtocolError):
             # Adapter errors are locally defined diagnostics, not raw HTTP bodies.
             report["reason"] = str(exc)
@@ -207,6 +270,13 @@ def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
             "Missing or unfinished hands may bias partial scores; do not treat these as a completed benchmark")
         report["completed_confirmation_hands"] = len(report["scores"]["main"])
         report["completed_pilot_hands"] = len(report["scores"]["pilot"])
+        if advanced_search:
+            report["search_diagnostics"] = agent.diagnostics() if agent is not None else {}
+            report.setdefault("completed_search_diagnostics", {})
+            report["decision_timing"] = agent.decision_timing() if agent is not None else empty_decision_timing()
+            report["wall_seconds"] = time.monotonic() - started
+            report["total_winnings_bb"] = sum(report["raw"]["main"])
+            report["main_action_seed"] = seed + 1
         for field, source in (("estimate", "scores"), ("raw_estimate", "raw")):
             values = report[source]["main"]
             if len(values) >= 2:
@@ -215,6 +285,10 @@ def run_benchmark(experiment, output, *, provider, max_seconds=86400, seed=None,
                     full_fixed_sample=report["status"] == "COMPLETE" and len(values) == main_count)
                 report[field] = result
         journal.close()
+        if results is not None:
+            results.close()
+        if decision_results is not None:
+            decision_results.close()
         write_json(output / "report.json", report)
     return report
 

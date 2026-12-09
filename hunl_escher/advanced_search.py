@@ -382,7 +382,16 @@ class AdvancedSearchPolicy:
             raise ValueError('Only the acting player may search')
         return self.action_probabilities_from_view(view)
 
-    def action_probabilities_from_view(self, view):
+    def action_probabilities_from_view(self, view, *, decision_deadline=None):
+        """Choose and commit one policy within a cooperative search budget.
+
+        An optional absolute monotonic deadline includes time already spent by
+        an outer inference caller. Blueprint fallback and belief bookkeeping
+        still finish when that deadline expires; native calls are not forcibly
+        interrupted, so the caller must separately enforce a send deadline.
+        """
+        if decision_deadline is not None and not math.isfinite(decision_deadline):
+            raise ValueError('decision_deadline must be finite')
         if view.actor != view.player:
             raise ValueError('Search requires the acting player observation')
         if (self.hero is not None and (self.hero != view.actor or
@@ -392,6 +401,8 @@ class AdvancedSearchPolicy:
         self.hero, self.hand = view.actor, tuple(sorted(view.hole_cards))
         started, before = time.monotonic(), self.oracle.rows
         deadline = started + self.config.max_decision_seconds
+        if decision_deadline is not None:
+            deadline = min(deadline, decision_deadline)
         self._stats['decisions'] += 1
         self._stats[f'street_{view.street}_decisions'] += 1
         self.beliefs.observe(view)
@@ -405,9 +416,14 @@ class AdvancedSearchPolicy:
                 # them, avoiding all-hand inference on blueprint-only streets.
                 self._stats['blueprint_street_decisions'] += 1
             else:
+                # Observation and the mandatory actual-hand fallback are part
+                # of the caller's budget, even though they must be allowed to
+                # finish so any returned action has a consistent commitment.
+                self.oracle.check_budget()
                 public, reach = self.beliefs.at(view)
                 indices = np.flatnonzero(~np.isin(HAND_ARRAY, view.board_cards).any(axis=1))
                 blueprint = dict(zip(indices, self.oracle.many([replace(view, hole_cards=HANDS[i]) for i in indices])))
+                self.oracle.check_budget()
                 if view.street < 2:
                     rows, applied = self._early(view, public, reach, blueprint, deadline)
                 else:
@@ -416,8 +432,20 @@ class AdvancedSearchPolicy:
             self._stats['stop_preprocessing_time_limit'] += 1
         finally:
             self.oracle.deadline = None
+        if rows is not None and time.monotonic() >= deadline:
+            # All-hand row assembly also costs time after the solver's last
+            # cooperative check. Do not deploy a strategy completed too late.
+            rows, applied = None, False
+            self._stats['stop_finalization_time_limit'] += 1
         result = fallback if rows is None else rows[HAND_INDEX[tuple(sorted(view.hole_cards))]]
         self.beliefs.commit_rows(view, rows, result)
+        if rows is not None and time.monotonic() >= deadline:
+            # Freezing a complete all-hand snapshot can itself consume the
+            # remaining reserve. The current action has not been observed, so
+            # replace only this commitment with the fallback actually returned.
+            rows, applied, result = None, False, fallback
+            self.beliefs.commit_rows(view, None, result)
+            self._stats['stop_finalization_time_limit'] += 1
         self.last_rows, self.last_history = rows, view.public_history
         planned_blueprint = view.street < 2 and not self.config.early_search_enabled
         if not planned_blueprint:

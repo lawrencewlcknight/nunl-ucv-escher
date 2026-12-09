@@ -324,3 +324,14 @@ as P200. Results include raw bb/100 and a 95% confidence interval. Resources are
 `c4-standard-2`, one Torch thread, and a 26-hour task limit with zero retries.
 Preparation is offline; submission is explicit. No training or chat automation
 is involved.
+
+The separate [P368 advanced-search Slumbot experiment](docs/P368_ADVANCED_SLUMBOT_BATCH.md)
+plays 8,000 private hands with no pilot using the same frozen P368 plus advanced
+turn/river search. It uses a 30-second full decision ceiling with a 29-second
+cooperative search deadline, preserving maturity gates and blueprint fallback.
+It records mean, median, minimum and maximum decision times and explicitly
+models opponent bets outside the policy menu while retaining their exact amounts
+in the game history. A single session
+on `c4-standard-4` has a 96-hour evaluation budget and 100-hour Batch hard stop.
+Reports include raw bb/100 with a 95% interval, search usage, off-menu likelihood
+diagnostics and latency. Preparation and tests make no live poker API calls.
