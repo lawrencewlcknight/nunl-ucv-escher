@@ -38,6 +38,12 @@ original bilateral baseline against P368 on matched duplicate deals. Its separat
 Local numerical and integration checks pass; a playing-strength gain remains to
 be established by the experiment.
 
+The [P368 learned-portfolio experiment](docs/p368_portfolio_search.md) adds
+self-generated bilateral continuation policies and full-range preflop/flop
+search to the persistent late-street engine. A standalone Google Batch pipeline
+trains and validates the library before comparing it against persistent-only
+search; inaccurate continuation estimates prevent the comparison from starting.
+
 The [P368 persistent-search experiment](docs/p368_persistent_search.md) tests
 betting-round re-solving, immutable own action commitments, richer native bet
 sizes, cached policy priors and a compiled full-range solver. Four compute
@@ -45,6 +51,14 @@ threads cooperate on each turn decision. A separate four-worker Google Batch
 job plays it directly against corrected advanced search with equal 30-second
 decision budgets, a 45-second hard guard and analytical-only result downloads.
 Preparing its immutable launch bundle does not submit the job.
+
+The [P368 public-belief learning experiment](docs/p368_rebel_search.md) trains
+new auxiliary per-hand value and policy networks using terminal teachers and
+search-generated self-play. A full-range CFR-D solver refreshes its boundary
+values from both players' changing ranges and retains a sampled iteration's
+strategy for public-belief updates. Independent validation gates precede a
+direct comparison against corrected advanced search at the same 30-second
+decision allowance. P368 remains frozen throughout the standalone Batch job.
 
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.

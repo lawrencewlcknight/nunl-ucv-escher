@@ -163,6 +163,11 @@ class PersistentSearchPolicy:
         return self.native_action_probabilities_from_view(state.decision_view(),
                                                           decision_deadline=decision_deadline)
 
+    def _early_solve(self, view, deadline):
+        """Extension point; the persistent-only control retains P368 exactly."""
+        self._stats['blueprint_street_decisions'] += 1
+        return None
+
     def _root(self, view):
         stop = street_prefix(view)
         public, reach = self.beliefs.at(view, stop=stop)
@@ -392,7 +397,7 @@ class PersistentSearchPolicy:
         try:
             self.oracle.deadline = deadline
             if view.street < 2:
-                self._stats['blueprint_street_decisions'] += 1
+                rows = self._early_solve(view, deadline)
             else:
                 self.oracle.check_budget()
                 rows = self._solve(view, deadline)
