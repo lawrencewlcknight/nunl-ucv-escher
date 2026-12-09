@@ -38,6 +38,14 @@ original bilateral baseline against P368 on matched duplicate deals. Its separat
 Local numerical and integration checks pass; a playing-strength gain remains to
 be established by the experiment.
 
+The [P368 persistent-search experiment](docs/p368_persistent_search.md) tests
+betting-round re-solving, immutable own action commitments, richer native bet
+sizes, cached policy priors and a compiled full-range solver. Four compute
+threads cooperate on each turn decision. A separate four-worker Google Batch
+job plays it directly against corrected advanced search with equal 30-second
+decision budgets, a 45-second hard guard and analytical-only result downloads.
+Preparing its immutable launch bundle does not submit the job.
+
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.
 A versioned Python adapter supplies exact chip amounts, public history and

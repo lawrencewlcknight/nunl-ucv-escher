@@ -28,7 +28,7 @@ where = ["."]
 include = ["hunl_escher*", "unbiased_escher*", "adaptive_escher*", "vr_deep_cfr*"]
 
 [tool.setuptools.package-data]
-hunl_escher = ["data/*.json"]
+hunl_escher = ["data/*.json", "*.cpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

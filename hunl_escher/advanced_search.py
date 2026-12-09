@@ -29,6 +29,12 @@ from .strategic_features import rank_cards
 
 ADVANCED_SEARCH_REVISION = 1
 BELIEF_POLICY_REVISION = 3
+DEADLINE_FINALIZATION_REVISION = 2
+
+
+def finalization_reserve(seconds):
+    """Reserve time inside the caller budget for rows and immutable snapshots."""
+    return min(.5, max(0., seconds) * .05)
 
 
 @dataclass(frozen=True)
@@ -527,8 +533,14 @@ class AdvancedSearchPolicy:
         # Reserve a small part of the existing decision budget for an exact
         # restricted-game maturity check. It does not certify the deployed
         # root mixture or future re-solves as safe in the complete HUNL game.
-        certificate_reserve = min(1., config.max_decision_seconds * .1) if view.street == 3 else 0.
-        stats = solver.advance(config.late_iterations, deadline=deadline - certificate_reserve)
+        remaining = max(0., deadline - time.monotonic())
+        finish_reserve = finalization_reserve(remaining)
+        certificate_reserve = min(1., remaining * .1) if view.street == 3 else 0.
+        # Turn sweeps previously ran to the final return deadline, so a mature
+        # time-limited strategy was necessarily discarded during row assembly.
+        # Both streets now finish optional work before committing the action.
+        stats = solver.advance(config.late_iterations,
+                               deadline=deadline - certificate_reserve - finish_reserve)
         self._stats['late_completed_iterations'] += stats['iterations']
         self._stats['late_stop_' + stats['stopped_reason']] += 1
         if stats['stopped_reason'] == 'nonfinite_update':
@@ -544,7 +556,7 @@ class AdvancedSearchPolicy:
             self._stats['late_rejected_board_coverage'] += 1
             return blueprint, False
         if view.street == 3:
-            certificate = solver.river_certificate(deadline=deadline)
+            certificate = solver.river_certificate(deadline=deadline - finish_reserve)
             if certificate is None:
                 self._stats['river_rejected_certificate_timeout'] += 1
                 return blueprint, False

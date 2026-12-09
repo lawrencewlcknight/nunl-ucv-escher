@@ -373,3 +373,32 @@ def test_solver_numerical_failure_is_explicit_fallback(monkeypatch):
     agent = AdvancedSearchPolicy(state.get_game(), Uniform())
     assert agent.action_probabilities(state) == Uniform().action_probabilities_from_view(state.decision_view())
     assert agent.diagnostics()['late_rejected_nonfinite'] == 1
+
+
+def test_mature_turn_budget_stop_can_finalize_before_return_deadline(monkeypatch):
+    from hunl_escher import range_search
+    now = [100.]
+    monkeypatch.setattr('hunl_escher.advanced_search.time.monotonic', lambda: now[0])
+    state = position(2)
+    view = state.decision_view()
+    actions = tuple(i for i, legal in enumerate(view.legal_mask) if legal)
+    class MatureSolver:
+        def __init__(self, *args, **kwargs):
+            self.actions = actions
+        def advance(self, iterations, deadline):
+            assert deadline < 130.
+            now[0] = deadline
+            return {'iterations': 600, 'stopped_reason': 'deadline',
+                    'turn_distinct_boards': 48, 'turn_board_counts': {i: 12 for i in range(48)}}
+        def root_policy(self):
+            now[0] += .05
+            rows = np.zeros((len(HANDS), len(actions)))
+            rows[:, actions.index(1)] = 1.
+            return rows
+    monkeypatch.setattr(range_search, 'RangeSearch', MatureSolver)
+    agent = AdvancedSearchPolicy(state.get_game(), Uniform(), AdvancedSearchConfig(max_decision_seconds=30.))
+    result = agent.action_probabilities_from_view(view)
+    assert result[1] > .9
+    assert agent.diagnostics()['searched_decisions'] == 1
+    assert now[0] < 130.
+    assert agent.last_rows is not None
