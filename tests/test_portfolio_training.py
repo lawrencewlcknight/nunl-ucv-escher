@@ -150,6 +150,46 @@ def test_missing_pair_cells_fail_closed_and_serialize_without_infinities():
         replace(config, validation_cells_per_pair_street=1)
 
 
+def test_quality_gate_failure_reasons_identify_value_and_response_failures():
+    config = small_config()
+    payoff = dict(passed=False, coverage=dict(complete=True), strata={
+        'all': dict(noise_adjusted_rmse_bb=35.24, bias_95_upper_absolute_bb=1.86),
+        'street_0': dict(noise_adjusted_rmse_bb=27.76, bias_95_upper_absolute_bb=1.68),
+        'street_1': dict(noise_adjusted_rmse_bb=41.39, bias_95_upper_absolute_bb=3.16),
+        'pair_1_0_1': dict(noise_adjusted_rmse_bb=50., bias_95_upper_absolute_bb=20.)})
+    responses = dict(passed=False, positive_fraction=.25, responses=[
+        dict(seat=0, choice=1, nearest_policy_tv=.005, lower=-1.2),
+        dict(seat=1, choice=1, nearest_policy_tv=.02, lower=-.5)])
+    reasons = training.quality_gate_failure_reasons(payoff, responses, config)
+    by_code = {reason['code']: reason for reason in reasons}
+    assert set(by_code) == {'payoff_rmse_exceeded', 'payoff_bias_exceeded',
+        'response_diversity_below_minimum', 'response_lower_bound_below_minimum',
+        'insufficient_positive_responses'}
+    rmse = by_code['payoff_rmse_exceeded']
+    assert rmse['maximum'] == 1. and rmse['failed_strata'] == 4
+    assert rmse['aggregate']['all'] == 35.24
+    assert rmse['worst'] == dict(stratum='pair_1_0_1', value=50.)
+    assert len(by_code['payoff_bias_exceeded']['failures']) == 3  # No per-pair bias gate.
+    assert by_code['response_diversity_below_minimum']['failures'] == [dict(seat=0, choice=1, value=.005)]
+    assert by_code['response_lower_bound_below_minimum']['failures'] == [dict(seat=0, choice=1, value=-1.2)]
+    json.dumps(reasons, allow_nan=False)
+
+
+def test_passing_quality_gate_has_no_failure_reasons_and_missing_coverage_is_explained():
+    config = small_config()
+    payoff = dict(passed=True, coverage=dict(complete=True), strata={
+        label: dict(noise_adjusted_rmse_bb=.1, bias_95_upper_absolute_bb=.1)
+        for label in ('all', 'street_0', 'street_1')})
+    responses = dict(passed=True, positive_fraction=.5, responses=[
+        dict(seat=0, choice=1, nearest_policy_tv=.02, lower=-.5)])
+    assert training.quality_gate_failure_reasons(payoff, responses, config) == []
+    payoff.update(passed=False, coverage=dict(complete=False, missing_pair_strata=['pair_1_1_1']))
+    reasons = training.quality_gate_failure_reasons(payoff, responses, config)
+    assert len(reasons) == 1
+    assert reasons[0]['code'] == 'payoff_coverage_incomplete'
+    assert reasons[0]['missing_pair_strata'] == ['pair_1_1_1']
+
+
 def test_expired_training_preserves_incomplete_status_without_artifact(trusted_uniform, tmp_path):
     result = training.train_portfolio(load_hunl_game(), trusted_uniform, tmp_path / "expired",
                                       small_config(), deadline=time.monotonic()-1)
@@ -213,6 +253,7 @@ def test_real_tiny_training_runs_generation_and_independent_gate_fails(trusted_u
                                       config, deadline=time.monotonic()+90)
     assert result["status"] == "QUALITY_GATE_FAILED"
     assert result["quality_gate"]["passed"] is False
+    assert result["failure_reasons"]
     assert result["actual_sizes"] == [2, 2]
     generation = result["generations"][0]
     assert generation["teacher_sizes"] == [1, 1]

@@ -195,7 +195,9 @@ def run_worker(workspace, source_uri, output_uri, *, workers=4, threads=4,
                 if training.get("status") == "INCOMPLETE_TRAINING_TIME_LIMIT" else "QUALITY_GATE_FAILED")
             stage(result_status)
             write_json(output / "report.json", dict(status=result_status,
-                evaluation_started=False, training=training, inference_caveat="No head-to-head evaluation was run."))
+                evaluation_started=False, training=training,
+                failure_reasons=training.get("failure_reasons", []),
+                inference_caveat="No head-to-head evaluation was run."))
             return status
         artifacts = output / "training/artifacts"
         load_validated_artifacts(artifacts, blueprint)

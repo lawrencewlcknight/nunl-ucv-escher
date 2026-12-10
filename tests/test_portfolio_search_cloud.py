@@ -163,9 +163,11 @@ def worker(tmp_path, monkeypatch):
 
 
 def test_failed_training_gate_prevents_any_head_to_head(worker, monkeypatch):
+    reasons = [dict(code="payoff_rmse_exceeded", maximum=1., aggregate=dict(all=35.24))]
     monkeypatch.setitem(sys.modules, "hunl_escher.portfolio_training", SimpleNamespace(
         PortfolioTrainingConfig=lambda **k: k,
-        train_portfolio=lambda *a: dict(status="VALIDATION_FAILED", quality_gate=dict(passed=False)),
+        train_portfolio=lambda *a: dict(status="VALIDATION_FAILED", quality_gate=dict(passed=False),
+                                       failure_reasons=reasons),
         load_validated_artifacts=lambda *a: pytest.fail("No artifact use after failed gate")))
     monkeypatch.setitem(sys.modules, "hunl_escher.portfolio_search_evaluate", SimpleNamespace(
         run_evaluation=lambda *a, **k: pytest.fail("No head-to-head after failed gate")))
@@ -173,6 +175,22 @@ def test_failed_training_gate_prevents_any_head_to_head(worker, monkeypatch):
     assert status["status"] == "QUALITY_GATE_FAILED"
     report = json.loads((worker[0] / "results/report.json").read_text())
     assert report["evaluation_started"] is False
+    assert report["failure_reasons"] == reasons
+
+
+@pytest.mark.parametrize("status", ["COMPLETE", "QUALITY_GATE_FAILED", "INCOMPLETE_TRAINING_TIME_LIMIT", "FAILED"])
+def test_main_keeps_nonzero_batch_exit_for_unaccepted_or_incomplete_experiment(tmp_path, monkeypatch, status):
+    monkeypatch.setattr(cloud, "run_worker", lambda **kwargs: dict(status=status))
+    monkeypatch.setattr(cloud.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(cloud.signal, "alarm", lambda *args: None)
+    argv = ["--workspace", str(tmp_path / "worker"), "--source-uri", "gs://test/source",
+            "--output-uri", "gs://test/output"]
+    if status == "COMPLETE":
+        assert cloud.main(argv) is None
+    else:
+        with pytest.raises(SystemExit) as failure:
+            cloud.main(argv)
+        assert failure.value.code == 1
 
 
 def test_ready_artifact_gate_and_reserved_eval_budget(worker, monkeypatch):

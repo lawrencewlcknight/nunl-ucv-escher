@@ -526,6 +526,60 @@ def validate_payoff(game, portfolio, payoff, boundaries, config, deadline):
     return report
 
 
+def quality_gate_failure_reasons(payoff_validation, response_validation, config):
+    """Explain existing gate outcomes without changing their acceptance rules."""
+    reasons = []
+    strata = payoff_validation.get('strata', {})
+    coverage = payoff_validation.get('coverage', {})
+    if not coverage.get('complete', False):
+        reasons.append(dict(code='payoff_coverage_incomplete',
+            missing_pair_strata=coverage.get('missing_pair_strata', []),
+            unexpected_pair_strata=coverage.get('unexpected_pair_strata', []),
+            incorrect_pair_cell_counts=coverage.get('incorrect_pair_cell_counts', {})))
+    excess = [(label, row['noise_adjusted_rmse_bb']) for label, row in strata.items()
+              if row.get('noise_adjusted_rmse_bb') is not None
+              and row['noise_adjusted_rmse_bb'] > config.max_noise_adjusted_rmse_bb]
+    if excess:
+        worst_label, worst_value = max(excess, key=lambda item: item[1])
+        reasons.append(dict(code='payoff_rmse_exceeded', metric='noise_adjusted_rmse_bb',
+            maximum=config.max_noise_adjusted_rmse_bb, failed_strata=len(excess),
+            checked_strata=len(strata),
+            aggregate={label: strata[label].get('noise_adjusted_rmse_bb')
+                       for label in ('all', 'street_0', 'street_1') if label in strata},
+            worst=dict(stratum=worst_label, value=worst_value)))
+    bias = [dict(stratum=label, value=strata[label].get('bias_95_upper_absolute_bb'))
+            for label in ('all', 'street_0', 'street_1') if label in strata
+            and (strata[label].get('bias_95_upper_absolute_bb') is None
+                 or strata[label]['bias_95_upper_absolute_bb'] > config.max_bias_upper_bb)]
+    if bias:
+        reasons.append(dict(code='payoff_bias_exceeded', metric='bias_95_upper_absolute_bb',
+                            maximum=config.max_bias_upper_bb, failures=bias))
+    if not payoff_validation.get('passed', False) and not reasons:
+        reasons.append(dict(code='payoff_gate_failed',
+                            description='The payoff validation did not pass; inspect payoff_validation.json.'))
+    response_reasons = []
+    responses = response_validation.get('responses', [])
+    diversity = [dict(seat=row['seat'], choice=row['choice'], value=row['nearest_policy_tv'])
+                 for row in responses if row['nearest_policy_tv'] < config.min_response_tv]
+    if diversity:
+        response_reasons.append(dict(code='response_diversity_below_minimum', metric='nearest_policy_tv',
+                                      minimum=config.min_response_tv, failures=diversity))
+    degradation = [dict(seat=row['seat'], choice=row['choice'], value=row['lower'])
+                   for row in responses if row['lower'] < -config.max_response_degradation_bb]
+    if degradation:
+        response_reasons.append(dict(code='response_lower_bound_below_minimum',
+            metric='paired_return_95_lower_bb', minimum=-config.max_response_degradation_bb,
+            failures=degradation))
+    positive = response_validation.get('positive_fraction')
+    if positive is not None and positive < config.min_response_positive_fraction:
+        response_reasons.append(dict(code='insufficient_positive_responses', metric='positive_fraction',
+                                      minimum=config.min_response_positive_fraction, value=positive))
+    if not response_validation.get('passed', False) and not response_reasons:
+        response_reasons.append(dict(code='response_gate_failed',
+            description='The response validation did not pass; inspect response_validation.json.'))
+    return reasons + response_reasons
+
+
 def _hash(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -691,6 +745,7 @@ def train_portfolio(game, blueprint, output, config=None, deadline=math.inf):
         write_json(output/'response_validation.json',response_gate)
         passed=bool(validation['passed'] and response_gate['passed'])
         report['quality_gate']=dict(passed=passed,payoff=validation['passed'],responses=response_gate['passed'])
+        report['failure_reasons']=quality_gate_failure_reasons(validation,response_gate,config)
         artifacts=output/'artifacts'
         artifacts.mkdir()
         portfolio.save(artifacts/'portfolio')
