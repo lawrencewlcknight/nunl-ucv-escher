@@ -11,7 +11,9 @@ from hunl_escher.recover_continuation import validate_completed_training
 
 def test_report_staging_cannot_publish_checkpoint_or_advance_pointer(tmp_path):
     source, target = tmp_path / 'run', tmp_path / 'reports'
-    names = ['training/state_001658/manifest.json', 'training/state_001658/metadata.pt',
+    names = ['training/.state_001659.tmp-test/manifest.json',
+             'training/.state_001659.tmp-test/arrays/array_0000.npy',
+             'training/state_001658/manifest.json', 'training/state_001658/metadata.pt',
              'training/latest.json', 'training/manifest.json', 'P32.pkl', 'P32.json',
              'cloud_checkpoint.json', 'training/policy_001658.pkl',
              'continuation.json', 'training/metrics_001658.json', 'evaluation/report.json',
@@ -26,6 +28,7 @@ def test_report_staging_cannot_publish_checkpoint_or_advance_pointer(tmp_path):
     stage_reports(source, target, training=True, final=True)
     assert (target / 'evaluation/hands.jsonl').exists()
     assert not (target / 'training/state_001658').exists()
+    assert not (target / 'training/.state_001659.tmp-test').exists()
 
 
 def test_prune_all_older_run_states_preserves_newer_and_other_prefixes(monkeypatch):

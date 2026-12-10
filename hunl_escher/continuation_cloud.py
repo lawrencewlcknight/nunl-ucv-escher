@@ -14,12 +14,14 @@ from .cloud_worker import sync_output
 from .continuation import checked_pointer, run_continuation, continuation_labels, report_labels
 from .continuation_evaluate import run_suite
 from .train import write_json
+from .storage_transfer import TEMPORARY_CHECKPOINT_EXCLUDE, exclude_temporary_checkpoint_uploads
 from .continuation_benchmark import run_final_benchmark
 from .continuation_evaluate import verified_checkpoint
 
 
 def storage(*args):
-    subprocess.run(['gcloud','storage',*map(str,args)],check=True,timeout=1800)
+    command = exclude_temporary_checkpoint_uploads(['gcloud', 'storage', *map(str, args)])
+    subprocess.run(command, check=True, timeout=1800)
 
 
 def extract_source(archive, destination):
@@ -102,7 +104,8 @@ def stage_reports(output, destination, *, training, final):
         relative = source.relative_to(output)
         if not source.is_file() or source.is_symlink():
             continue
-        if any(re.fullmatch(r'state_[0-9]+', part) for part in relative.parts):
+        if (any(re.fullmatch(r'state_[0-9]+', part) for part in relative.parts)
+                or re.match(TEMPORARY_CHECKPOINT_EXCLUDE, relative.as_posix())):
             continue
         if source.suffix not in ('.json', '.jsonl', '.log', '.md'):
             continue

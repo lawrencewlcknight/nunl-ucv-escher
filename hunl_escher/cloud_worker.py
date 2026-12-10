@@ -9,12 +9,14 @@ import time
 
 from .experiment import run_experiment, upload_recovery
 from .train import write_json
+from .storage_transfer import exclude_temporary_checkpoint_uploads
 
 
 def sync_output(path, destination, *, exclude=None):
-    return subprocess.run(["gcloud", "storage", "rsync", "--recursive",
-                          *(["--exclude", exclude] if exclude else []), str(path), destination],
-                          timeout=1200, check=False).returncode
+    command = exclude_temporary_checkpoint_uploads(
+        ["gcloud", "storage", "rsync", "--recursive",
+         *(["--exclude", exclude] if exclude else []), str(path), destination])
+    return subprocess.run(command, timeout=1200, check=False).returncode
 
 
 def fetch_file(uri, destination):

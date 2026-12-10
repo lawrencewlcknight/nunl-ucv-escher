@@ -6,6 +6,32 @@ import sys
 import time
 
 
+# Sharded saves are built here before atomic publication as state_<iteration>.
+# Match both root-level and nested directories with gcloud's relative paths.
+TEMPORARY_CHECKPOINT_EXCLUDE = r'(^|.*/)\.state_[0-9]+\.tmp-[^/]+(/.*)?$'
+
+
+def exclude_temporary_checkpoint_uploads(command):
+    """Add the temporary-state filter to local-to-GCS rsync commands.
+
+    Repository callers place source/destination last. Keep existing exclusions,
+    completed-state publication and cloud-to-local recovery downloads intact.
+    """
+    command = list(command)
+    if (command[:3] != ['gcloud', 'storage', 'rsync'] or len(command) < 5
+            or '://' in str(command[-2]) or not str(command[-1]).startswith('gs://')):
+        return command
+    for index in range(3, len(command) - 2):
+        if command[index] in ('--exclude', '-x'):
+            command[index + 1] += '|' + TEMPORARY_CHECKPOINT_EXCLUDE
+            return command
+        if command[index].startswith('--exclude='):
+            command[index] += '|' + TEMPORARY_CHECKPOINT_EXCLUDE
+            return command
+    command[3:3] = ['--exclude', TEMPORARY_CHECKPOINT_EXCLUDE]
+    return command
+
+
 def transient_error(error):
     if isinstance(error, subprocess.TimeoutExpired):
         return True
@@ -27,6 +53,7 @@ def run_transfer(command, *, timeout, attempts=4):
         raise ValueError('Retries are restricted to idempotent storage copies')
     if attempts < 1 or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('Invalid transfer retry limits')
+    command = exclude_temporary_checkpoint_uploads(command)
     deadline = time.monotonic() + timeout
     for attempt in range(attempts):
         remaining = deadline - time.monotonic()
