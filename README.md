@@ -38,6 +38,13 @@ original bilateral baseline against P368 on matched duplicate deals. Its separat
 Local numerical and integration checks pass; a playing-strength gain remains to
 be established by the experiment.
 
+The [P368 original advanced-search replication](docs/P368_ADVANCED_REPLICATION.md)
+tests the archived December 6 policy with its original 60-second allowance
+against frozen P368 on 64,000 new hands in 32,000 duplicate pairs. Four
+`c4-standard-16` Batch tasks in Praxis run 64 workers and aggregate results
+automatically. Only a complete fixed sample supports confirmatory inference;
+preparing the immutable bundle does not launch compute.
+
 The [P368 learned-portfolio experiment](docs/p368_portfolio_search.md) adds
 self-generated bilateral continuation policies and full-range preflop/flop
 search to the persistent late-street engine. A standalone Google Batch pipeline
