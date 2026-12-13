@@ -108,9 +108,12 @@ def run_worker(workspace, source_uri, output_uri, *, workers=4, max_hours=96., t
         status.update(workers=workers, torch_threads_per_worker=1, task_max_hours=task_max_hours,
             benchmark_max_hours=max_hours, design=BENCHMARK_DESIGN,
             policy_design=benchmark.experiment_design())
-        root = download_policy(source_uri, Path(workspace) / "policy", policy_hours=368)
+        download_uri = output_uri + "/inputs"
+        root = download_policy(source_uri, Path(workspace) / "policy", policy_hours=368,
+                               download_uri=download_uri)
         verification = dict(status="VERIFIED", verified_unix=time.time(),
-            source_uri=source_uri, policy_hours=368, policy=profile["label"],
+            source_uri=source_uri, download_uri=download_uri,
+            policy_hours=368, policy=profile["label"],
             outer_iteration=profile["iteration"], policy_sha256=profile["policy_sha256"],
             manifest_sha256=profile["manifest_sha256"])
         write_json(output / "source_verification.json", verification)

@@ -6,6 +6,8 @@ import threading
 import pytest
 
 from hunl_escher import parallel_slumbot, parallel_slumbot_cloud as cloud
+from hunl_escher import p128_benchmark_cloud as policy_cloud
+from hunl_escher.checkpointing import sha256_file
 from hunl_escher.train import write_json
 
 
@@ -79,8 +81,9 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setattr(cloud, "storage", lambda *args: None)
     monkeypatch.delenv("PARALLEL_SLUMBOT_TASK_STARTED_UNIX", raising=False)
     monkeypatch.setattr(cloud.time, "time", lambda: 400000.)
-    def download(source, root, *, policy_hours):
+    def download(source, root, *, policy_hours, download_uri):
         assert source == cloud.benchmark_profile(368)["uri"] and policy_hours == 368
+        assert download_uri == "gs://test/output/inputs"
         root.mkdir()
         return root
     monkeypatch.setattr(cloud, "download_policy", download)
@@ -107,6 +110,58 @@ def test_worker_calls_four_worker_runner_with_remaining_budget(worker, monkeypat
     verification = json.loads((worker[0] / "results/source_verification.json").read_text())
     assert verification["policy_sha256"] == cloud.benchmark_profile(368)["policy_sha256"]
     assert verification["outer_iteration"] == 17331
+    assert verification["source_uri"] == worker[1]
+    assert verification["download_uri"] == worker[2] + "/inputs"
+
+
+@pytest.mark.parametrize("corrupt", [None, "continuation.json", "P368.pkl"])
+def test_worker_uses_staged_inputs_and_rejects_corruption_before_deserialize_or_play(
+        tmp_path, monkeypatch, corrupt):
+    artifacts = {name: name.encode() for name in ("continuation.json", "P368.json", "P368.pkl")}
+    source = tmp_path / "source"
+    source.mkdir()
+    for name, data in artifacts.items():
+        (source / name).write_bytes(data)
+    profile = dict(cloud.benchmark_profile(368),
+        manifest_sha256=sha256_file(source / "continuation.json"),
+        policy_sha256=sha256_file(source / "P368.pkl"))
+    monkeypatch.setattr(cloud, "benchmark_profile", lambda hours: profile)
+    monkeypatch.setattr(policy_cloud, "benchmark_profile", lambda hours: profile)
+    monkeypatch.setattr(cloud, "storage", lambda *a: None)
+    monkeypatch.delenv("PARALLEL_SLUMBOT_TASK_STARTED_UNIX", raising=False)
+    reads, verified, played = [], [], []
+    def transfer(operation, uri, destination):
+        assert operation == "cp"
+        assert uri.startswith("gs://test/output/inputs/")
+        reads.append(uri)
+        name = uri.rsplit("/", 1)[1]
+        destination.write_bytes(b"corrupt" if name == corrupt else artifacts[name])
+    def verify(root, *, policy_hours):
+        # This boundary performs metadata validation and model deserialization.
+        assert corrupt is None and policy_hours == 368
+        verified.append(root)
+    def benchmark(root, output, **kwargs):
+        assert verified == [root]
+        played.append(root)
+        output.mkdir()
+        report = dict(status="COMPLETE", completed_confirmation_hands=8000)
+        write_json(output / "report.json", report)
+        return report
+    monkeypatch.setattr(policy_cloud, "storage", transfer)
+    monkeypatch.setattr(policy_cloud, "verified_candidate", verify)
+    monkeypatch.setattr(parallel_slumbot, "run_benchmark", benchmark)
+    workspace = tmp_path / "worker"
+    if corrupt:
+        with pytest.raises(ValueError, match="artifact checksum mismatch"):
+            cloud.run_worker(workspace, profile["uri"], "gs://test/output")
+        assert not verified and not played
+        report = json.loads((workspace / "results/benchmark/report.json").read_text())
+        assert report["play_started"] is False and report["fresh_hand_attempts"] == 0
+    else:
+        assert cloud.run_worker(workspace, profile["uri"], "gs://test/output")["status"] == "COMPLETE"
+        assert verified == played == [workspace / "policy"]
+    expected_names = ["continuation.json"] if corrupt == "continuation.json" else list(artifacts)
+    assert reads == ["gs://test/output/inputs/" + name for name in expected_names]
 
 
 def test_setup_exhaustion_never_requests_live_hands(worker, monkeypatch):

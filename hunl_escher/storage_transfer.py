@@ -11,11 +11,26 @@ import time
 TEMPORARY_CHECKPOINT_EXCLUDE = r'(^|.*/)\.state_[0-9]+\.tmp-[^/]+(/.*)?$'
 
 
+def _exclude_argument(pattern):
+    """Encode one Python regex as one element of gcloud's ArgList flag.
+
+    ``--exclude`` is list-valued: leading carets can introduce a custom
+    delimiter, and commas otherwise split the regex (including ``{1,3}``).
+    Choose an explicit delimiter absent from the pattern so neither regex
+    anchors nor quantifiers are interpreted by the CLI's list parser.
+    """
+    delimiter = '__HUNL_RSYNC_EXCLUDE__'
+    while delimiter in pattern:
+        delimiter += '_'
+    return '^' + delimiter + '^' + pattern
+
+
 def exclude_temporary_checkpoint_uploads(command):
     """Add the temporary-state filter to local-to-GCS rsync commands.
 
     Repository callers place source/destination last. Keep existing exclusions,
     completed-state publication and cloud-to-local recovery downloads intact.
+    Existing exclusions are Python regex strings, not encoded gcloud lists.
     """
     command = list(command)
     if (command[:3] != ['gcloud', 'storage', 'rsync'] or len(command) < 5
@@ -23,12 +38,14 @@ def exclude_temporary_checkpoint_uploads(command):
         return command
     for index in range(3, len(command) - 2):
         if command[index] in ('--exclude', '-x'):
-            command[index + 1] += '|' + TEMPORARY_CHECKPOINT_EXCLUDE
+            command[index + 1] = _exclude_argument(
+                command[index + 1] + '|' + TEMPORARY_CHECKPOINT_EXCLUDE)
             return command
         if command[index].startswith('--exclude='):
-            command[index] += '|' + TEMPORARY_CHECKPOINT_EXCLUDE
+            command[index] = '--exclude=' + _exclude_argument(
+                command[index].split('=', 1)[1] + '|' + TEMPORARY_CHECKPOINT_EXCLUDE)
             return command
-    command[3:3] = ['--exclude', TEMPORARY_CHECKPOINT_EXCLUDE]
+    command[3:3] = ['--exclude', _exclude_argument(TEMPORARY_CHECKPOINT_EXCLUDE)]
     return command
 
 

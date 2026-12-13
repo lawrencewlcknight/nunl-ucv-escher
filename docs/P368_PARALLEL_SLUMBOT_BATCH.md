@@ -70,8 +70,12 @@ can extend runtime. Four workers leave CPU and memory headroom on this VM.
 The launcher pins the experiment contract, policy/manifest hashes, source
 archive hash, job hash and plan hash. Preparing is offline. Submission verifies
 the remote P368 manifest, rejects an existing job or occupied output prefix,
-and reserves a new prefix using conditional object creation. It cannot
-silently overwrite another run or change the prepared resource/sample budget.
+and reserves a new prefix using conditional object creation. It stages only
+`continuation.json`, `P368.json` and `P368.pkl` (about 1.35 MB total) from pinned
+object generations into that prefix's `inputs/` directory before submitting
+compute. The worker verifies the manifest and policy hashes before loading.
+It cannot silently overwrite another run or change the prepared resource/sample
+budget.
 
 ## Prepare and submit
 
@@ -93,8 +97,19 @@ python3 tools/launch_parallel_slumbot.py \
 
 A prepared directory cannot be replaced. Use a new `--run-name` and `--output`
 for a deliberately separate run. Submission requires the selected account to
-access the old P368 source and the Praxis destination, and the task service
-account must be able to read the source policy and publish results.
+access the old P368 source and the Praxis destination. The task service account
+needs read/write access to its Praxis experiment prefix; it no longer needs
+read access to the older project's bucket.
+
+## December 13 startup repair
+
+`hunl-p368-advanced-slumbot-retry-20261213-132341` failed after 58 seconds,
+before requesting any live hands. Its Praxis service account received a 403
+when reading the original P368 manifest from the older project's bucket.
+Failure-report publication then hit a separate `gcloud --exclude` parsing
+error. Runtime revision 2 stages the three inference inputs in Praxis and
+uses the corrected exclusion encoding. Regenerate the bundle with a fresh
+run name; do not resubmit the old `job.json` or replace its source archive.
 
 ## Analytical downloads only
 

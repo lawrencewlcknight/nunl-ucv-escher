@@ -32,9 +32,17 @@ def selected_paths(command, paths):
     patterns = []
     for i, arg in enumerate(command):
         if arg in ('--exclude', '-x'):
-            patterns.append(command[i + 1])
+            value = command[i + 1]
         elif arg.startswith('--exclude='):
-            patterns.append(arg.split('=', 1)[1])
+            value = arg.split('=', 1)[1]
+        else:
+            continue
+        # --exclude uses gcloud ArgList before regex compilation, rather than
+        # treating the raw CLI token as a regular expression.
+        delimiter = ','
+        if value.startswith('^') and '^' in value[1:]:
+            delimiter, value = value[1:].split('^', 1)
+        patterns.extend(value.split(delimiter))
     return {p for p in paths if not any(re.match(pattern, p) for pattern in patterns)}
 
 

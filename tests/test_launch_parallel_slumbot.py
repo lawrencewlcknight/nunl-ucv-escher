@@ -45,6 +45,9 @@ def test_offline_bundle_pins_corrected_search_four_workers_and_single_vm(tmp_pat
     assert plan["plan_sha256"] == launcher.plan_digest(plan)
     assert plan["project"] == "praxis-citron-391817" and plan["region"] == "us-central1"
     assert plan["service_account"] == "494844078624-compute@developer.gserviceaccount.com"
+    assert plan["runtime_revision"] == 2
+    assert plan["runtime_input_location"] == "experiment_output_prefix/inputs"
+    assert set(plan["source_objects"]) == {"continuation.json", "P368.json", "P368.pkl"}
     assert plan["uri"].startswith("gs://praxis-citron-391817-fhp-escher-results/hunl/")
     assert plan["expected_policy_sha256"] == "7558dab48c6918b4b6d6acad29ae41069ffa9a3f8219468afb8f3d26183d7d98"
     assert plan["benchmark_design"]["pilot_hands"] == 0
@@ -175,9 +178,38 @@ def test_submit_uses_reconstructed_commands_not_saved_arbitrary_commands(launche
     monkeypatch.setattr(launcher.subprocess, "run", lambda command, **kwargs:
         calls.append(command) or SimpleNamespace(stdout="[]"))
     launcher.submit_prepared(output)
-    assert len(calls) == 5 and all(command[0] == "gcloud" for command in calls)
-    assert all(command[1:4] == ["storage", "cp", "--if-generation-match=0"] for command in calls[1:4])
+    assert len(calls) == 8 and all(command[0] == "gcloud" for command in calls)
+    assert all(command[1:4] == ["storage", "cp", "--if-generation-match=0"] for command in calls[1:-1])
+    assert calls[1][-1] == plan["uri"] + "/launch.json"
+    for command, (name, record) in zip(calls[2:5], plan["source_objects"].items()):
+        assert command[-2] == plan["source_uri"] + "/" + name + "#" + record["generation"]
+        assert command[-1] == plan["uri"] + "/inputs/" + name
     assert calls[-1][1:4] == ["batch", "jobs", "submit"]
+
+
+def test_input_staging_failure_never_submits_compute(launcher, prepared, monkeypatch):
+    output, _ = prepared
+    monkeypatch.setattr(launcher, "verify_remote_manifest", lambda plan: None)
+    monkeypatch.setattr(launcher, "verify_empty_prefix", lambda plan: None)
+    calls = []
+    def transfer(command, **kwargs):
+        calls.append(command)
+        if command[-1].endswith("/inputs/P368.pkl"):
+            raise subprocess.CalledProcessError(1, command)
+        return SimpleNamespace(stdout="[]")
+    monkeypatch.setattr(launcher.subprocess, "run", transfer)
+    with pytest.raises(subprocess.CalledProcessError):
+        launcher.submit_prepared(output)
+    assert not any(command[1:4] == ["batch", "jobs", "submit"] for command in calls)
+
+
+def test_old_cross_project_runtime_is_rejected(launcher, prepared, monkeypatch):
+    output, plan = prepared
+    plan["runtime_revision"] = 1
+    save_plan(launcher, output, plan)
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("Old runtime submitted"))
+    with pytest.raises(ValueError, match="pinned P368"):
+        launcher.submit_prepared(output)
 
 
 def test_submit_cannot_mix_build_options(launcher, monkeypatch):

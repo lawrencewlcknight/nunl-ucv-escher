@@ -16,14 +16,22 @@ from hunl_escher.parallel_slumbot_cloud import (ANALYTICS_FILES, AUDIT_FILES,
 from batch_runtime import bootstrap, job_spec
 from launch_learning_check import source_archive
 from launch_advanced_slumbot import (BATCH_PATH, digest, plan_digest,
-    submission_commands, verify_empty_prefix, verify_remote_manifest)
+    submission_commands as base_submission_commands, verify_empty_prefix, verify_remote_manifest)
 
-RUNTIME_REVISION = 1
+RUNTIME_REVISION = 2
 DEFAULT_RUN_NAME = "hunl-p368-advanced-slumbot-parallel-20261213"
 DEFAULT_PROJECT = "praxis-citron-391817"
 DEFAULT_REGION = "us-central1"
 DEFAULT_BUCKET = "gs://praxis-citron-391817-fhp-escher-results/hunl"
 DEFAULT_SERVICE_ACCOUNT = "494844078624-compute@developer.gserviceaccount.com"
+
+# The submitting account stages these immutable inference inputs in Praxis.
+# Runtime workers need access only to their own experiment's bucket.
+SOURCE_OBJECTS = {
+    "continuation.json": dict(generation="1796436101746613", bytes=111824),
+    "P368.json": dict(generation="1796436099948527", bytes=7064),
+    "P368.pkl": dict(generation="1796436099295666", bytes=1233680),
+}
 
 
 def fixed_contract():
@@ -31,6 +39,8 @@ def fixed_contract():
     return dict(experiment=EXPERIMENT, runtime_revision=RUNTIME_REVISION,
         policy_hours=368, source_uri=profile["uri"],
         expected_manifest_sha256=profile["manifest_sha256"], expected_policy_sha256=profile["policy_sha256"],
+        source_objects={name: dict(record) for name, record in SOURCE_OBJECTS.items()},
+        runtime_input_location="experiment_output_prefix/inputs",
         machine="c4-standard-16", cpu_milli=16000, memory_mib=56000, workers=4,
         torch_threads_per_worker=1, disk_gb=50, provisioning_model="STANDARD", max_retry_count=0,
         publication_interval_seconds=120, publication_reserve_seconds=PUBLICATION_RESERVE_SECONDS,
@@ -85,6 +95,17 @@ def make_job(plan):
     job["allocationPolicy"]["instances"][0]["policy"]["machineType"] = "c4-standard-16"
     job["allocationPolicy"]["location"] = {"allowedLocations": ["regions/" + plan["region"]]}
     return job, script
+
+
+def submission_commands(directory, plan):
+    commands = base_submission_commands(directory, plan)
+    staged = [["gcloud", "storage", "cp", "--if-generation-match=0",
+        plan["source_uri"] + "/" + name + "#" + record["generation"],
+        plan["uri"] + "/inputs/" + name]
+        for name, record in plan["source_objects"].items()]
+    # Reserve a fresh prefix first. A failed input copy must never submit paid
+    # compute; never overwrite another run or require cross-project worker IAM.
+    return commands[:1] + staged + commands[1:]
 
 
 def build_bundle(output, *, run_name=DEFAULT_RUN_NAME, project=DEFAULT_PROJECT,

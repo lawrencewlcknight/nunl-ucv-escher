@@ -74,7 +74,8 @@ def test_preparation_is_offline_and_changed_bundle_cannot_submit(tmp_path, monke
 
 
 @pytest.mark.parametrize('hours', [128, 200, 368])
-def test_download_only_three_required_artifacts(tmp_path, monkeypatch, hours):
+@pytest.mark.parametrize('download_uri', [None, 'gs://test/staged/inputs/'])
+def test_download_only_three_required_artifacts(tmp_path, monkeypatch, hours, download_uri):
     source = tmp_path / 'source'
     source.mkdir()
     label = f'P{hours}'
@@ -84,21 +85,36 @@ def test_download_only_three_required_artifacts(tmp_path, monkeypatch, hours):
                    policy_sha256=sha256_file(source / (label + '.pkl')),
                    manifest_sha256=sha256_file(source / 'continuation.json'))
     monkeypatch.setattr(cloud, 'benchmark_profile', lambda hours=128: profile)
-    monkeypatch.setattr(cloud, 'verified_candidate', lambda root, **kwargs: None)
-    seen = []
+    verified = []
+    monkeypatch.setattr(cloud, 'verified_candidate', lambda root, **kwargs: verified.append((root, kwargs)))
+    seen, uris = [], []
     def transfer(operation, uri, destination):
         assert operation == 'cp'
         name = uri.rsplit('/', 1)[1]
         seen.append(name)
+        uris.append(uri)
         shutil.copyfile(source / name, destination)
     monkeypatch.setattr(cloud, 'storage', transfer)
-    cloud.download_policy('gs://test/source', tmp_path / 'download', hours)
+    cloud.download_policy('gs://test/source', tmp_path / 'download', hours, download_uri=download_uri)
     assert seen == ['continuation.json', label + '.json', label + '.pkl']
+    prefix = (download_uri or 'gs://test/source').rstrip('/')
+    assert uris == [prefix + '/' + name for name in seen]
+    assert verified == [(tmp_path / 'download', {'policy_hours': hours})]
     seen.clear()
+    verified.clear()
     (source / 'continuation.json').write_text('changed')
     with pytest.raises(ValueError, match='checksum mismatch'):
-        cloud.download_policy('gs://test/source', tmp_path / 'rejected', hours)
+        cloud.download_policy('gs://test/source', tmp_path / 'rejected', hours, download_uri=download_uri)
     assert seen == ['continuation.json']
+    assert verified == []
+
+
+def test_staged_download_cannot_override_pinned_provenance(tmp_path, monkeypatch):
+    monkeypatch.setattr(cloud, 'storage', lambda *a, **k: pytest.fail('Invalid source reached storage'))
+    with pytest.raises(ValueError, match='Source URI differs'):
+        cloud.download_policy('gs://other/policy', tmp_path / 'download', 368,
+                              download_uri='gs://test/staged/inputs')
+    assert not (tmp_path / 'download').exists()
 
 
 @pytest.mark.parametrize('hours', [200, 368])

@@ -11,17 +11,19 @@ from .p128_benchmark import run_benchmark, verified_candidate, POLICY_SHA256, MA
 from .benchmark_sources import benchmark_profile
 
 
-def download_policy(source_uri, root, policy_hours=128):
+def download_policy(source_uri, root, policy_hours=128, *, download_uri=None):
+    """Verify pinned provenance while optionally reading an identical staged copy."""
     profile = benchmark_profile(policy_hours)
     if source_uri.rstrip('/') != profile['uri']:
         raise ValueError('Source URI differs from pinned benchmark')
+    download_uri = (source_uri if download_uri is None else download_uri).rstrip('/')
     label = profile['label']
     root = Path(root)
     root.mkdir(parents=True, exist_ok=False)
     for name, expected in (("continuation.json", profile['manifest_sha256']), (label + '.json', None),
                            (label + '.pkl', profile['policy_sha256'])):
         target = root / name
-        storage("cp", source_uri.rstrip("/") + "/" + name, target)
+        storage("cp", download_uri + "/" + name, target)
         if expected is not None and sha256_file(target) != expected:
             raise ValueError(label + " artifact checksum mismatch: " + name)
     verified_candidate(root, policy_hours=policy_hours)
