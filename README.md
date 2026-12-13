@@ -354,6 +354,12 @@ as P200. Results include raw bb/100 and a 95% confidence interval. Resources are
 Preparation is offline; submission is explicit. No training or chat automation
 is involved.
 
+The [corrected 60-second parallel Slumbot experiment](docs/P368_PARALLEL_SLUMBOT_BATCH.md)
+evaluates P368 plus advanced search over 8,000 hands using four search workers
+on one `c4-standard-16` in Praxis/us-central1. One shared HTTP coordinator
+serializes requests across the four private sessions; reports preserve exact
+hand accounting and per-decision timings.
+
 The separate [P368 advanced-search Slumbot experiment](docs/P368_ADVANCED_SLUMBOT_BATCH.md)
 plays 8,000 private hands with no pilot using the same frozen P368 plus advanced
 turn/river search. At a 30-second cooperative decision deadline it falls back to

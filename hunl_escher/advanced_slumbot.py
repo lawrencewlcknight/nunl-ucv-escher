@@ -7,6 +7,7 @@ import argparse
 from bisect import insort
 from dataclasses import asdict
 import json
+import math
 from pathlib import Path
 import time
 
@@ -26,9 +27,10 @@ DECISION_LIMIT_SECONDS = 45.
 DECISION_FINISH_RESERVE_SECONDS = 15.
 
 
-def search_configuration():
-    return asdict(AdvancedSearchConfig(max_decision_seconds=
-        DECISION_LIMIT_SECONDS - DECISION_FINISH_RESERVE_SECONDS))
+def search_configuration(search_seconds=DECISION_LIMIT_SECONDS - DECISION_FINISH_RESERVE_SECONDS):
+    if not math.isfinite(search_seconds) or search_seconds <= 0:
+        raise ValueError("search_seconds must be finite and positive")
+    return asdict(AdvancedSearchConfig(max_decision_seconds=search_seconds))
 
 
 class DecisionTimeLimitExceeded(RuntimeError):
@@ -37,7 +39,10 @@ class DecisionTimeLimitExceeded(RuntimeError):
 
 class DecisionTimings:
     """Exact median and extrema across decisions, not averages of hand means."""
-    def __init__(self):
+    def __init__(self, limit_seconds=DECISION_LIMIT_SECONDS):
+        if not math.isfinite(limit_seconds) or limit_seconds <= 0:
+            raise ValueError("limit_seconds must be finite and positive")
+        self.limit_seconds = limit_seconds
         self.samples = []
         self.total = 0.
         self.returned = self.over_limit = 0
@@ -46,7 +51,7 @@ class DecisionTimings:
         insort(self.samples, seconds)
         self.total += seconds
         self.returned += outcome == "returned"
-        self.over_limit += seconds >= DECISION_LIMIT_SECONDS
+        self.over_limit += seconds >= self.limit_seconds
 
     def summary(self):
         count = len(self.samples)
@@ -57,11 +62,11 @@ class DecisionTimings:
             median_seconds=median, min_seconds=self.samples[0] if count else None,
             max_seconds=self.samples[-1] if count else None,
             over_limit_count=self.over_limit, returned_count=self.returned,
-            failed_count=count - self.returned, limit_seconds=DECISION_LIMIT_SECONDS)
+            failed_count=count - self.returned, limit_seconds=self.limit_seconds)
 
 
-def empty_decision_timing():
-    return DecisionTimings().summary()
+def empty_decision_timing(limit_seconds=DECISION_LIMIT_SECONDS):
+    return DecisionTimings(limit_seconds).summary()
 
 
 def experiment_design():
@@ -85,20 +90,27 @@ def experiment_design():
 
 
 class AdvancedSearchAgent(Agent):
-    def __init__(self, kind="checkpoint", *, checkpoint=None, seed=ACTION_SEED, deadline=None):
+    def __init__(self, kind="checkpoint", *, checkpoint=None, seed=ACTION_SEED, deadline=None,
+                 search_seconds=DECISION_LIMIT_SECONDS - DECISION_FINISH_RESERVE_SECONDS,
+                 decision_limit_seconds=DECISION_LIMIT_SECONDS):
         if kind != "checkpoint":
             raise ValueError("Advanced Slumbot benchmark requires a frozen checkpoint")
+        configuration = search_configuration(search_seconds)
+        if not math.isfinite(decision_limit_seconds) or decision_limit_seconds <= search_seconds:
+            raise ValueError("decision_limit_seconds must be finite and greater than search_seconds")
+        self.search_seconds = search_seconds
+        self.decision_limit_seconds = decision_limit_seconds
         super().__init__(kind, checkpoint=checkpoint, seed=seed)
         self.policy = SlumbotSearchPolicy(load_hunl_game(self.action_menu), self.policy,
-                                         AdvancedSearchConfig(**search_configuration()))
+                                         AdvancedSearchConfig(**configuration))
         self.deadline = deadline
         self.on_decision = None
-        self._decision_timings = DecisionTimings()
-        self._hand_timings = DecisionTimings()
+        self._decision_timings = DecisionTimings(decision_limit_seconds)
+        self._hand_timings = DecisionTimings(decision_limit_seconds)
 
     def reset_hand(self):
         self.policy.reset_hand()
-        self._hand_timings = DecisionTimings()
+        self._hand_timings = DecisionTimings(self.decision_limit_seconds)
 
     def diagnostics(self):
         return self.policy.diagnostics()
@@ -112,7 +124,7 @@ class AdvancedSearchAgent(Agent):
     def choose(self, view):
         started = time.monotonic()
         outcome = "error"
-        self.policy.decision_deadline = started + (DECISION_LIMIT_SECONDS - DECISION_FINISH_RESERVE_SECONDS)
+        self.policy.decision_deadline = started + self.search_seconds
         if self.deadline is not None:
             self.policy.decision_deadline = min(self.policy.decision_deadline, self.deadline)
         try:
@@ -133,7 +145,7 @@ class AdvancedSearchAgent(Agent):
         finally:
             self.policy.decision_deadline = None
             elapsed = time.monotonic() - started
-            over_limit = elapsed >= DECISION_LIMIT_SECONDS
+            over_limit = elapsed >= self.decision_limit_seconds
             reject = over_limit and outcome == "returned"
             if reject:
                 outcome = "decision_limit_exceeded"
@@ -144,7 +156,8 @@ class AdvancedSearchAgent(Agent):
                 self.on_decision(dict(ordinal=ordinal, elapsed_seconds=elapsed,
                     street=view.street, outcome=outcome, over_limit=over_limit))
             if reject:
-                raise DecisionTimeLimitExceeded("Algorithm decision reached the 45-second limit; action was not submitted")
+                raise DecisionTimeLimitExceeded(
+                    f"Algorithm decision reached the {self.decision_limit_seconds:g}-second limit; action was not submitted")
 
 
 def run_benchmark(experiment, output, *, max_seconds=BENCHMARK_SECONDS, seed=ACTION_SEED,
