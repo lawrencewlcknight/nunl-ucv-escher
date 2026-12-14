@@ -371,3 +371,14 @@ in the game history. A single session
 on `c4-standard-4` has a 96-hour evaluation budget and 100-hour Batch hard stop.
 Reports include raw bb/100 with a 95% interval, search usage, off-menu likelihood
 diagnostics and latency. Preparation and tests make no live poker API calls.
+
+### HUNL P368 with advanced search against GTO Wizard
+
+The [GTO Wizard search benchmark](docs/p368_advanced_gtow.md) plays 8,000 fresh
+hands with no pilot using the corrected 60-second advanced-search configuration.
+It reuses the validated GTO action adapter, reserves time for search finalization,
+and supervises each decision from a separate process with a 75-second watchdog.
+It reports per-hand AIVAT and raw bb/100, uncertainty, search acceptance/fallbacks
+and decision timings. One `c4-standard-4` Batch task runs in Praxis/us-central1;
+the existing GTO secret remains in its explicitly configured Secret Manager
+project. Preparation is offline, and submission is explicit.
