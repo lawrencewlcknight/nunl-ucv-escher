@@ -12,6 +12,27 @@ import pytest
 from hunl_escher import advanced_gtow_cloud as cloud
 
 
+@pytest.mark.parametrize("version", [(3, 9, 6), (3, 13, 0)])
+def test_unsupported_python_fails_before_loading_runtime_dependencies(version):
+    script = Path(__file__).resolve().parents[1] / "tools/launch_advanced_gtow.py"
+    code = (
+        "import runpy, sys; "
+        "sys.version_info = " + repr(version) + "; "
+        "sys.argv = [" + repr(str(script)) + ", '--help']; "
+        "runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    # -S deliberately removes site-packages: this must fail clearly before
+    # importing the poker engine or neural-network dependencies.
+    result = subprocess.run([sys.executable, "-S", "-c", code],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert "requires Python 3.10-3.12" in result.stderr
+    assert ".".join(map(str, version)) in result.stderr
+    assert sys.executable in result.stderr
+    assert "shell alias" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 @pytest.fixture
 def launcher():
     root = Path(__file__).resolve().parents[1]

@@ -72,6 +72,14 @@ does not register or rename a leaderboard entry.
 Use the repository's supported Python environment (Python 3.10–3.12 with the
 project dependencies installed):
 
+Check `python -c 'import sys; print(sys.executable, sys.version)'` first. A shell
+alias such as `alias python=/usr/bin/python3` overrides Conda activation and can
+select macOS Python 3.9. In that case invoke the environment's interpreter
+explicitly for both commands below, for example
+`/Users/lawrenceknight/miniconda3/envs/open_spiel/bin/python`. The launcher rejects
+unsupported Python versions before loading the poker runtime. No change to the
+search implementation or existing Conda environment is needed.
+
 ```bash
 cd /Users/lawrenceknight/Documents/deep_cfr_v3/hunl-ucv-escher
 python tools/launch_advanced_gtow.py \

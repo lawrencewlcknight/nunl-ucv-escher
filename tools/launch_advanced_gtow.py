@@ -8,6 +8,15 @@ import shlex
 import subprocess
 import sys
 
+if not (3, 10) <= sys.version_info[:2] < (3, 13):
+    raise SystemExit(
+        "This launcher requires Python 3.10-3.12; running Python "
+        + ".".join(str(part) for part in sys.version_info[:3])
+        + " at " + sys.executable + ". "
+        "Invoke the supported environment's Python by its full path; "
+        "a shell alias can override Conda activation."
+    )
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hunl_escher import advanced_gtow as benchmark
 from hunl_escher.benchmark_sources import benchmark_profile
