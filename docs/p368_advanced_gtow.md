@@ -1,8 +1,9 @@
-# P368 with corrected advanced search against GTO Wizard
+# Four-worker P368 advanced-search benchmark against GTO Wizard
 
 This is an inference-only Google Cloud Batch experiment. It freezes the same
 P368 weights and advanced turn/river search used in the corrected 60-second
-Slumbot experiment. It uses the existing GTO Wizard researcher API adapter.
+Slumbot experiment. Four isolated hand and search contexts reuse the existing
+GTO Wizard researcher API adapter on one VM.
 Preparation is offline; submission is a separate command. No training,
 chat schedule, pilot or automatic Batch retry is introduced.
 
@@ -10,12 +11,13 @@ chat schedule, pilot or automatic Batch retry is introduced.
 
 | Setting | Value |
 | --- | --- |
-| Suggested run | `hunl-p368-advanced-gtow-20261213` |
+| Suggested run | `hunl-p368-advanced-gtow-parallel-20261214` |
 | Project / region | `praxis-citron-391817` / `us-central1` |
-| Worker | One `c4-standard-4`, 50 GB disk; one search subprocess, one Torch thread |
+| Worker VM | One `c4-standard-16`, 50 GB disk; four search subprocesses, one Torch thread each |
 | Policy | P368, iteration 17,331; SHA-256 `7558dab48c6918b4b6d6acad29ae41069ffa9a3f8219468afb8f3d26183d7d98` |
 | Game | Heads-up no-limit, 200 BB, 50/100 blinds, stacks reset each hand |
-| Sample | 8,000 fresh-hand attempts, no pilot, one serial session |
+| Sample | 8,000 fresh-hand attempts total: four fixed allocations of 2,000, no pilot |
+| HTTP concurrency | At most four requests in flight, one per worker; request starts globally spaced by at least 0.5 seconds |
 | Primary outcome | Per-hand server AIVAT, converted from chips to BB; mean bb/100 and 95% Student-t interval |
 | Secondary outcome | Raw winnings, bb/100 and 95% interval |
 | Search | P368 preflop/flop; advanced full-range turn/river solver |
@@ -26,13 +28,26 @@ chat schedule, pilot or automatic Batch retry is introduced.
 
 The 8,000-hand count is the chosen experiment sample, not a claim about a current
 daily API quota. The [current benchmark FAQ](https://gtowizard.com/benchmark/)
-lists 100,000 hands per user per month. Other use of the same account shares its
-quota. Run this experiment without other GTO jobs on that key, so account-scoped
-version metadata is interpretable. The actual results come only from this run's
+lists 10,000 hands per day, 25,000 per week and 50,000 per month for each user
+and game (checked 14 December 2026). Other use of the same account shares these
+quotas; parallel workers do not multiply the allowance. Run this experiment
+without other GTO jobs on that key, so account-scoped version metadata is
+interpretable. The actual results come only from this run's
 terminal hand responses, never the account's historical aggregate.
+
+Plan for **approximately 12–24 hours**, provisionally. The corrected four-worker
+Slumbot run (`hunl-p368-advanced-slumbot-fixed-20261213`) completed 6,518 hands
+in 9.63 hours before a provider error, equivalent to about 11.8 hours for 8,000 hands at that observed throughput. GTO Wizard can
+produce different betting trajectories and HTTP delays; this is an extrapolation,
+not a measured GTO runtime. The 96-hour/100-hour limits remain safety bounds.
 
 ## Corrections and invariants
 
+- Four independent clients and search subprocesses retain their own hand IDs,
+  ranges, committed policies and action seeds. Each worker has a fixed allocation
+  of 2,000 hand reservations; cancelled or unresolved attempts are never reassigned.
+  The coordinator globally paces actual HTTP starts, including documented busy
+  retries, and permits only one outstanding request per worker.
 - The new runner explicitly selects **60s / 75s**, avoiding the old serial
   Slumbot wrapper's 30s / 45s defaults. `DEADLINE_FINALIZATION_REVISION=2`
   reserves time *inside* the search allowance to finalize a useful strategy.
@@ -55,12 +70,13 @@ terminal hand responses, never the account's historical aggregate.
   run without replacing the missing hand. Explicit provider busy responses
   retain the existing transport's bounded retry policy; uncertain POSTs are
   never blindly replayed.
-- Reports contain all-attempt and completed-hand timing/diagnostics, mean,
+- Reports include per-worker progress and unresolved attempts as well as
+  all-attempt and completed-hand timing/diagnostics, mean,
   median, minimum, maximum, p95/p99, search acceptance/fallback counts, and
   unfinished-hand warnings. Missing hands can bias an incomplete sample.
 - Model manifest and policy hashes are checked before any play. Search workers
-  receive no API key. The parent holds the key only in memory and reports no
-  credentials. Analytical downloads exclude action logs, weights and archives.
+  receive no API key. The key remains in parent-process memory and is excluded
+  from reports. Analytical downloads exclude action logs, weights and archives.
 
 This is an absolute external benchmark. A historical P368 result is an unpaired
 comparison with possible engine/version changes, not proof of a causal search
@@ -82,16 +98,17 @@ search implementation or existing Conda environment is needed.
 
 ```bash
 cd /Users/lawrenceknight/Documents/deep_cfr_v3/hunl-ucv-escher
-python tools/launch_advanced_gtow.py \
-  --run-name hunl-p368-advanced-gtow-20261213 \
-  --output outputs/cloud-hunl-p368-advanced-gtow-20261213
+/Users/lawrenceknight/miniconda3/envs/open_spiel/bin/python tools/launch_advanced_gtow.py \
+  --run-name hunl-p368-advanced-gtow-parallel-20261214 \
+  --output outputs/cloud-hunl-p368-advanced-gtow-parallel-20261214
 ```
 
 Inspect the generated `launch.json` and `job.json`. The launcher pins the
 source archive, policy, manifest, configuration, resource limits and result
 allowlist. It rejects modified bundles, duplicate jobs and reused output
-prefixes. It stages only the three immutable inference inputs into the Praxis
-run prefix before submission, avoiding cross-project access to model storage
+prefixes. Runtime revision 2 rejects every previously prepared serial bundle;
+prepare the new parallel run in the fresh directory shown above. It stages only
+the three immutable inference inputs into the Praxis run prefix before submission, avoiding cross-project access to model storage
 from the VM.
 
 The existing API key lives in Secret Manager in `clever-overview-399515`, secret
@@ -116,8 +133,8 @@ Do not put a literal API key in either argument.
 Submit the reviewed immutable bundle:
 
 ```bash
-python tools/launch_advanced_gtow.py \
-  --submit-prepared outputs/cloud-hunl-p368-advanced-gtow-20261213
+/Users/lawrenceknight/miniconda3/envs/open_spiel/bin/python tools/launch_advanced_gtow.py \
+  --submit-prepared outputs/cloud-hunl-p368-advanced-gtow-parallel-20261214
 ```
 
 An unsuccessful submission must be inspected before using a new name. Never
@@ -129,15 +146,15 @@ After completion, download the explicit six-file allowlist. A failed copy
 exits rather than silently presenting old local files as fresh results:
 
 ```bash
-python - <<'PY'
+/Users/lawrenceknight/miniconda3/envs/open_spiel/bin/python - <<'PY'
 import json
 from pathlib import Path
 import subprocess
 from hunl_escher.advanced_gtow_cloud import ANALYTICS_FILES
 
-plan = json.loads(Path('outputs/cloud-hunl-p368-advanced-gtow-20261213/launch.json').read_text())
+plan = json.loads(Path('outputs/cloud-hunl-p368-advanced-gtow-parallel-20261214/launch.json').read_text())
 assert plan['download_files'] == list(ANALYTICS_FILES)
-output = Path('outputs/hunl-p368-advanced-gtow-20261213-results')
+output = Path('outputs/hunl-p368-advanced-gtow-parallel-20261214-results')
 for name in ANALYTICS_FILES:
     destination = output / name
     destination.parent.mkdir(parents=True, exist_ok=True)

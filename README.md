@@ -376,9 +376,13 @@ diagnostics and latency. Preparation and tests make no live poker API calls.
 
 The [GTO Wizard search benchmark](docs/p368_advanced_gtow.md) plays 8,000 fresh
 hands with no pilot using the corrected 60-second advanced-search configuration.
-It reuses the validated GTO action adapter, reserves time for search finalization,
-and supervises each decision from a separate process with a 75-second watchdog.
+Four isolated hand/search workers play 2,000 hands each on one `c4-standard-16`.
+HTTP starts are globally paced at 0.5 seconds, with at most four requests in flight
+and one per worker. It reuses the validated GTO action adapter, reserves time for
+search finalization, and supervises each decision from a separate process with a 75-second watchdog.
 It reports per-hand AIVAT and raw bb/100, uncertainty, search acceptance/fallbacks
-and decision timings. One `c4-standard-4` Batch task runs in Praxis/us-central1;
+and decision timings. One Batch task runs in Praxis/us-central1;
 the existing GTO secret remains in its explicitly configured Secret Manager
-project. Preparation is offline, and submission is explicit.
+project. Preparation is offline, and submission is explicit. Use a fresh revision-2
+parallel bundle; previous serial launch plans are rejected. The provisional
+12–24-hour runtime estimate does not replace the 96-hour benchmark/100-hour task caps.

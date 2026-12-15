@@ -1,11 +1,15 @@
 """Pinned P368 plus corrected 60-second advanced search against GTO Wizard.
 
-One authenticated wire session owns a fixed fresh-hand sample. A persistent
-credential-free child owns search and committed beliefs; the parent can stop a
-stalled native solve before any late action reaches the provider. No training,
+Four isolated wire sessions each own a fixed quarter of the fresh-hand sample.
+Each persistent credential-free child owns its search and committed beliefs.
+Parent supervision rejects late decisions and stops all sessions after failure,
+while retaining terminal outcomes from requests already in flight. No training,
 pilot, hand replacement, or automatic experiment restart is performed.
 """
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import math
@@ -13,30 +17,34 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import time
+import threading
 from urllib.parse import urlencode
 
 from .advanced_search import DEADLINE_FINALIZATION_REVISION, finalization_reserve
 from .advanced_slumbot import search_configuration as _search_configuration
-from .api import APIError
+from .api import APIError, JSONTransport
 from .benchmark import client_for, collect_hand
 from .checkpointing import load_checkpoint_payload, sha256_file
 from .evaluation_stats import estimate
 from .gtow_p32 import DeadlineTransport
 from .p128_benchmark import HandBudget, verified_candidate
-from .parallel_slumbot import _search_worker, timing_summary
+from .parallel_slumbot import _search_worker, timing_summary as _base_timing_summary
 from .play import Journal
 from .remote import ProtocolError, parse_gtow
 from .slumbot_search_policy import OPPONENT_ACTION_MODEL
 from .train import write_json
 
 
-EXPERIMENT = "hunl_p368_advanced_search_gtow60_v1"
+EXPERIMENT = "hunl_p368_advanced_search_gtow_parallel60_v1"
+WORKERS = 4
+HANDS_PER_WORKER = 2000
 TOTAL_HANDS = 8000
 BENCHMARK_SECONDS = 96 * 3600
 ACTION_SEED = 36813801
 DECISION_SOFT_LIMIT_SECONDS = 60.
 DECISION_LIMIT_SECONDS = 75.
 STARTUP_SECONDS = 600.
+MINIMUM_REQUEST_INTERVAL_SECONDS = .5
 
 
 def search_configuration():
@@ -46,11 +54,15 @@ def search_configuration():
 def experiment_design():
     return dict(experiment=EXPERIMENT, policy="P368", provider="gtow",
         policy_variant="advanced_turn_river_search", game_name="HUNL 200BB",
-        search_config=search_configuration(), workers=1, torch_threads=1,
-        concurrent_hands=1, session_count=1, seed=ACTION_SEED,
+        search_config=search_configuration(), workers=WORKERS, search_workers=WORKERS, torch_threads=1,
+        concurrent_hands=WORKERS, session_count=WORKERS, seed=ACTION_SEED,
+        worker_seeds=[ACTION_SEED + i for i in range(WORKERS)],
+        worker_seed_scope="distinct action-sampling streams; historical search seed remains 20261206",
+        hands_per_worker=HANDS_PER_WORKER,
+        assignment="fixed disjoint contiguous hand ordinals per worker; no work stealing",
         pilot_hands=0, confirmation_hands=TOTAL_HANDS, total_hand_cap=TOTAL_HANDS,
         fixed_sample=True, alpha=.05, primary_metric="aivat_bb", secondary_metric="raw_bb",
-        interval_unit="independent fresh server hand",
+        interval_unit="independent fresh server hand; four sessions pooled",
         sample_cap_basis="predeclared research sample; not a claim about the provider quota",
         automatic_retries=0, decision_soft_limit_seconds=DECISION_SOFT_LIMIT_SECONDS,
         decision_limit_seconds=DECISION_LIMIT_SECONDS,
@@ -65,10 +77,25 @@ def experiment_design():
         opponent_action_model=OPPONENT_ACTION_MODEL,
         opponent_range_model="frozen P368 with explicit off-menu raise likelihood interpolation; not the GTO Wizard strategy",
         public_history_model="exact native bets; interpolation affects only opponent hand likelihoods",
-        request_timeout_seconds=180, minimum_request_interval_seconds=.5,
+        request_timeout_seconds=180, minimum_request_interval_seconds=MINIMUM_REQUEST_INTERVAL_SECONDS,
+        request_interval_scope="global_request_start", max_concurrent_http_requests=WORKERS,
+        max_concurrent_http_requests_per_worker=1,
+        fresh_hand_attempt_scope="durable reservations, conservatively including reservations cancelled before HTTP admission; issued_new_hands counts admitted creation requests once",
         transport_retry_policy="bounded provider engine-busy retries of the same request; uncertain mutations are never blindly resent or replaced",
         opponent_version_check_scope="coarse account metadata for the run time window; no per-hand version attestation",
         interpretation="Absolute external benchmark of frozen P368 plus corrected advanced search. Historical checkpoints use different deals and may use different opponent versions; this is not a causal improvement or exploitability test.")
+
+
+def timing_summary(records):
+    """Preserve measured algorithm durations and separately count parent rejects."""
+    summary = _base_timing_summary(records)
+    summary.update(limit_seconds=DECISION_LIMIT_SECONDS,
+        over_limit_count=sum(row.get("elapsed_seconds") is not None and
+            (row.get("over_limit", False) or row["elapsed_seconds"] >= DECISION_LIMIT_SECONDS)
+            for row in records),
+        parent_watchdog_rejection_count=sum(row.get("outcome") == "parent_watchdog_rejection"
+                                            for row in records))
+    return summary
 
 
 def empty_decision_timing():
@@ -93,15 +120,21 @@ class SearchWorkerFailure(RuntimeError):
         super().__init__(reason)
 
 
+class BenchmarkCancelled(RuntimeError):
+    """Another worker failed; do not issue a new action or replacement hand."""
+
+
 class SearchProcessAgent:
     """Inference facade accepted by the existing strict remote-hand runner."""
-    def __init__(self, spec, identity, deadline, *, worker_target=None):
+    def __init__(self, spec, identity, deadline, *, worker_target=None,
+                 seed=ACTION_SEED, cancel_event=None):
         if worker_target is None:
             from . import parallel_slumbot
             if (parallel_slumbot.search_configuration() != search_configuration()
                     or parallel_slumbot.DECISION_LIMIT_SECONDS != DECISION_LIMIT_SECONDS):
                 raise ValueError("Shared search worker no longer matches the declared GTO experiment")
         self.deadline = deadline
+        self.cancel_event = cancel_event
         self.on_decision = None
         self.records, self.hand_records = [], []
         self._diagnostics = {}
@@ -113,7 +146,7 @@ class SearchProcessAgent:
         context = mp.get_context("spawn")
         self.pipe, child = context.Pipe()
         self.process = context.Process(target=_credential_free_worker, args=(
-            worker_target or _search_worker, child, spec, identity, ACTION_SEED, deadline))
+            worker_target or _search_worker, child, spec, identity, seed, deadline))
         # Spawn imports NumPy before the target runs. Set native thread counts
         # before process creation, rather than relying on Torch's later limits.
         # The provider credential remains exclusively in the parent session.
@@ -143,6 +176,8 @@ class SearchProcessAgent:
 
     def _receive(self, deadline, *, startup=False):
         while True:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise BenchmarkCancelled("Search cancelled after another worker stopped")
             now = time.monotonic()
             if now >= deadline:
                 status = "INCOMPLETE_TIME_LIMIT" if now >= self.deadline else (
@@ -171,6 +206,8 @@ class SearchProcessAgent:
             self.on_decision(dict(row))
 
     def choose(self, view):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise BenchmarkCancelled("No new decision after another worker stopped")
         if time.monotonic() >= self.deadline:
             raise TimeoutError("Benchmark wall budget exhausted before inference")
         self._decision_id += 1
@@ -228,6 +265,8 @@ class SearchProcessAgent:
                     raise TimeoutError("Benchmark wall budget exhausted during inference")
                 if illegal:
                     raise SearchWorkerFailure("INCOMPLETE_WORKER_FAILURE", "Worker returned an illegal action")
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    raise BenchmarkCancelled("Action was not submitted after another worker stopped")
                 return action
         except BaseException as exc:
             if not recorded:
@@ -235,7 +274,8 @@ class SearchProcessAgent:
                 status = getattr(exc, "status", None)
                 self._record(dict(elapsed_seconds=None, street=view.street, censored=True,
                     elapsed_lower_bound_seconds=elapsed,
-                    outcome="watchdog" if status == "INCOMPLETE_DECISION_TIME_LIMIT" else "worker_error",
+                    outcome="watchdog" if status == "INCOMPLETE_DECISION_TIME_LIMIT" else
+                            "cancelled" if isinstance(exc, BenchmarkCancelled) else "worker_error",
                     over_limit=status == "INCOMPLETE_DECISION_TIME_LIMIT"))
             raise
 
@@ -280,8 +320,149 @@ def _version_snapshot(client, start_date):
                 start_date=start_date)
 
 
+class RequestGate:
+    """Globally pace physical request starts without serializing HTTP waits."""
+    def __init__(self, stop, deadline, *, minimum_interval=MINIMUM_REQUEST_INTERVAL_SECONDS):
+        self.stop, self.deadline, self.minimum_interval = stop, deadline, minimum_interval
+        self.lock = threading.Lock()
+        self.last_start = None
+        self.active = self.peak_active = self.started_requests = 0
+
+    def invoke(self, operation, method, path, body=None, *, on_start=None):
+        with self.lock:
+            while True:
+                now = time.monotonic()
+                if now >= self.deadline:
+                    raise TimeoutError("Benchmark wall budget exhausted before HTTP")
+                if method == "POST" and self.stop.is_set():
+                    raise BenchmarkCancelled("No new mutation after another worker stopped")
+                delay = 0. if self.last_start is None else self.minimum_interval - (now - self.last_start)
+                if delay <= 0:
+                    break
+                time.sleep(min(.02, delay))
+            # Logging precedes admission; its I/O cannot compress the spacing
+            # between actual request starts in separate threads.
+            undo_admission = on_start(method, path) if on_start is not None else None
+            try:
+                if time.monotonic() >= self.deadline:
+                    raise TimeoutError("Benchmark wall budget exhausted during HTTP admission")
+                if method == "POST" and self.stop.is_set():
+                    raise BenchmarkCancelled("Mutation cancelled before HTTP admission")
+            except BaseException:
+                # A durable reservation/intent can survive cancellation, but a
+                # request rejected before this boundary was never admitted.
+                if callable(undo_admission):
+                    undo_admission()
+                raise
+            self.last_start = time.monotonic()
+            self.started_requests += 1
+            self.active += 1
+            self.peak_active = max(self.peak_active, self.active)
+        try:
+            return operation(method, path, body)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+class CoordinatedTransport:
+    """Gate every physical retry of a real transport, or each mock request.
+
+    An in-flight POST is allowed to return after cancellation. Its bounded
+    authoritative recovery GET is also allowed. No subsequent POST is admitted.
+    """
+    def __init__(self, transport, gate, on_start):
+        self.transport, self.gate = transport, gate
+        self.method = None
+        if isinstance(transport, JSONTransport):
+            transport.deadline = gate.deadline
+            original_once, original_sleep = transport._once, transport.sleep
+            # The global gate replaces per-session pacing. A second sleep
+            # after admission could otherwise make independent starts bunch.
+            transport.min_interval = 0.
+
+            def once(method, path, body):
+                return gate.invoke(original_once, method, path, body, on_start=on_start)
+
+            def sleep(seconds):
+                # Provider busy backoff is interruptible; recovery GET backoff
+                # remains bounded by the transport's experiment deadline.
+                remaining = seconds
+                while remaining > 0:
+                    if self.method == "POST" and gate.stop.is_set():
+                        raise BenchmarkCancelled("Provider retry cancelled after another worker stopped")
+                    if time.monotonic() >= gate.deadline:
+                        raise TimeoutError("Benchmark wall budget exhausted during HTTP backoff")
+                    interval = min(.05, remaining)
+                    original_sleep(interval)
+                    remaining -= interval
+
+            transport._once, transport.sleep = once, sleep
+            self._request = transport.request
+        else:
+            self._request = lambda method, path, body=None: gate.invoke(
+                transport.request, method, path, body, on_start=on_start)
+
+    def request(self, method, path, body=None):
+        self.method = method
+        return self._request(method, path, body)
+
+
+@dataclass
+class WorkerSlot:
+    index: int
+    target: int
+    client: object = None
+    agent: object = None
+    attempted: int = 0
+    issued: int = 0
+    completed: int = 0
+    ordinal: int | None = None
+    hand_id: int | None = None
+    phase: str = "starting"
+    stopped: bool = True
+    issued_ordinals: set = field(default_factory=set)
+    completed_diagnostics: dict = field(default_factory=dict)
+    completed_records: list = field(default_factory=list)
+    values: list = field(default_factory=list)
+
+
+class OwnedHandClient:
+    """Claim fresh hand identity before inference and validate each action."""
+    def __init__(self, client, claim, check_owner, stop):
+        self.client, self.claim, self.check_owner, self.stop = client, claim, check_owner, stop
+
+    def __getattr__(self, name):
+        return getattr(self.client, name)
+
+    def new_hand(self):
+        if self.stop.is_set():
+            raise BenchmarkCancelled("No replacement hand after cancellation")
+        state = self.client.new_hand()
+        self.claim(state)
+        return state
+
+    def act(self, index):
+        self.check_owner()
+        if self.stop.is_set():
+            raise BenchmarkCancelled("No action after another worker stopped")
+        return self.client.act(index)
+
+
+class LockedJournal:
+    def __init__(self, journal, lock, worker_id):
+        self.journal, self.lock, self.worker_id = journal, lock, worker_id
+
+    def write(self, event, **data):
+        with self.lock:
+            self.journal.write(event, worker_id=self.worker_id, **data)
+
+
 def run_benchmark(experiment, output, *, max_seconds=BENCHMARK_SECONDS,
-                  smoke=False, client_factory=None, preflight=False, _worker_target=None):
+                  smoke=False, client_factory=None, preflight=False, _worker_target=None,
+                  workers=WORKERS):
+    if type(workers) is not int or workers != WORKERS:
+        raise ValueError("This experiment requires exactly four workers")
     if not math.isfinite(max_seconds) or max_seconds <= 0:
         raise ValueError("Invalid benchmark wall budget")
     if smoke and client_factory is None:
@@ -297,6 +478,7 @@ def run_benchmark(experiment, output, *, max_seconds=BENCHMARK_SECONDS,
     deadline = started + max_seconds
     start_date = datetime.now(timezone.utc).isoformat()
     total = 8 if smoke else TOTAL_HANDS
+    per_worker = total // WORKERS
     menu = tuple(load_checkpoint_payload(spec["checkpoint"])["game"]["action_menu"])
     design = dict(experiment_design(), **identity, smoke=smoke, max_seconds=max_seconds,
                   preflight_only=preflight, start_date=start_date,
@@ -304,125 +486,318 @@ def run_benchmark(experiment, output, *, max_seconds=BENCHMARK_SECONDS,
                     ("advanced_gtow.py", "parallel_slumbot.py", "advanced_slumbot.py", "advanced_search.py",
                      "range_search.py", "slumbot_search_policy.py", "modicum.py", "api.py", "remote.py",
                      "play.py", "benchmark.py", "p128_benchmark.py", "benchmark_sources.py")})
-    design.update(confirmation_hands=total, total_hand_cap=total)
+    design.update(confirmation_hands=total, total_hand_cap=total, hands_per_worker=per_worker)
     write_json(output / "design.json", design)
     report = dict(design, status="STARTING", scores={"pilot": [], "main": []},
         raw={"pilot": [], "main": []}, completed_pilot_hands=0, completed_confirmation_hands=0,
-        fresh_hand_attempts=0, unresolved_hand_attempt=False, excluded_existing_hand_ids=[],
+        fresh_hand_attempts=0, issued_new_hands=0, unresolved_hand_attempt=False,
+        unresolved_hand_attempts=[], excluded_existing_hand_ids=[], failures=[],
         version_checks=[], opponent_version_verified=False, estimate=None, raw_estimate=None,
         workers_stopped=True, search_diagnostics={}, completed_search_diagnostics={}, diagnostics_incomplete=False,
         decision_timing=empty_decision_timing(), completed_decision_timing=empty_decision_timing(),
-        decision_timing_by_street=timings_by_street([]), completed_decision_timing_by_street=timings_by_street([]))
+        decision_timing_by_street=timings_by_street([]), completed_decision_timing_by_street=timings_by_street([]),
+        worker_progress=[], worker_summary=[])
     write_json(output / "report.json", report)
-    journal = results = decision_results = None
-    agent = client = None
-    completed_ids = set()
-    completed_records = []
-    ordinal = 0
+    lock = threading.RLock()
+    version_lock = threading.Lock()
+    stop = threading.Event()
+    gate = RequestGate(stop, deadline, minimum_interval=MINIMUM_REQUEST_INTERVAL_SECONDS)
+    slots = [WorkerSlot(index=i, target=per_worker) for i in range(WORKERS)]
+    settled, owners, excluded_ids = {}, {}, set()
+    journal = results = decision_results = executor = None
+    futures = []
+    completed_since_version = 0
 
     def save():
-        report.update(wall_seconds=time.monotonic() - started,
-            completed_confirmation_hands=len(report["scores"]["main"]),
-            total_winnings_bb=sum(report["raw"]["main"]),
-            total_aivat_bb=sum(report["scores"]["main"]))
-        if agent is not None:
-            report.update(search_diagnostics=agent.diagnostics(), decision_timing=agent.decision_timing(),
-                decision_timing_by_street=timings_by_street(agent.records),
-                diagnostics_incomplete=any(row.get("censored", False) for row in agent.records))
-        report.update(completed_decision_timing=timing_summary(completed_records),
-                      completed_decision_timing_by_street=timings_by_street(completed_records))
-        write_json(output / "report.json", report)
+        with lock:
+            records = [row for slot in slots if slot.agent is not None for row in list(slot.agent.records)]
+            completed_records = [row for slot in slots for row in slot.completed_records]
+            search_diagnostics, completed_diagnostics = Counter(), Counter()
+            summaries, progress = [], []
+            for slot in slots:
+                diagnostics = slot.agent.diagnostics() if slot.agent is not None else {}
+                search_diagnostics.update(diagnostics)
+                completed_diagnostics.update(slot.completed_diagnostics)
+                worker_records = list(slot.agent.records) if slot.agent is not None else []
+                state = dict(worker_id=slot.index, target_hands=slot.target,
+                    attempted=slot.attempted, issued_new_hands=slot.issued, completed=slot.completed,
+                    phase=slot.phase, ordinal=slot.ordinal, hand_id=slot.hand_id)
+                progress.append(state)
+                summaries.append(dict(state, seed=ACTION_SEED + slot.index, stopped=slot.stopped,
+                    total_winnings_bb=sum(row[1] for row in slot.values),
+                    total_aivat_bb=sum(row[0] for row in slot.values),
+                    search_diagnostics=diagnostics, completed_search_diagnostics=dict(slot.completed_diagnostics),
+                    decision_timing=timing_summary(worker_records),
+                    completed_decision_timing=timing_summary(slot.completed_records),
+                    decision_timing_by_street=timings_by_street(worker_records),
+                    completed_decision_timing_by_street=timings_by_street(slot.completed_records),
+                    diagnostics_incomplete=any(row.get("censored", False) for row in worker_records)))
+            values = [settled[ordinal] for ordinal in sorted(settled)]
+            report.update(wall_seconds=time.monotonic() - started,
+                completed_confirmation_hands=len(values),
+                fresh_hand_attempts=sum(slot.attempted for slot in slots),
+                issued_new_hands=sum(slot.issued for slot in slots),
+                unresolved_hand_attempt=any(slot.attempted != slot.completed for slot in slots),
+                unresolved_hand_attempts=[dict(worker_id=slot.index, ordinal=slot.ordinal,
+                    hand_id=slot.hand_id, phase=slot.phase,
+                    creation_request_admitted=slot.ordinal in slot.issued_ordinals)
+                    for slot in slots if slot.attempted != slot.completed],
+                scores={"pilot": [], "main": [row[0] for row in values]},
+                raw={"pilot": [], "main": [row[1] for row in values]},
+                scored_hand_ordinals=sorted(settled),
+                total_winnings_bb=sum(row[1] for row in values),
+                total_aivat_bb=sum(row[0] for row in values),
+                search_diagnostics=dict(search_diagnostics),
+                completed_search_diagnostics=dict(completed_diagnostics),
+                decision_timing=timing_summary(records),
+                decision_timing_by_street=timings_by_street(records),
+                completed_decision_timing=timing_summary(completed_records),
+                completed_decision_timing_by_street=timings_by_street(completed_records),
+                diagnostics_incomplete=any(row.get("censored", False) for row in records),
+                worker_progress=progress, worker_summary=summaries,
+                # Do not take the request gate lock while holding report lock:
+                # its admission journal uses the opposite lock order.
+                maximum_concurrent_http_requests_observed=gate.peak_active,
+                http_requests_started=gate.started_requests)
+            write_json(output / "report.json", report)
 
-    def reserve_hand(attempted):
-        report.update(fresh_hand_attempts=attempted, unresolved_hand_attempt=True)
-        save()  # Durable reservation precedes the mutating POST.
+    def fail(exc, slot=None):
+        with lock:
+            if isinstance(exc, BenchmarkCancelled):
+                return
+            if isinstance(exc, SearchWorkerFailure):
+                status = exc.status
+            elif isinstance(exc, TimeoutError):
+                status = "INCOMPLETE_TIME_LIMIT"
+            elif isinstance(exc, APIError):
+                status = "INCOMPLETE_PROVIDER_ERROR"
+            elif isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                status = "INTERRUPTED"
+            else:
+                status = "EVALUATION_ERROR"
+            if isinstance(exc, ProtocolError) and str(exc) == "Opponent engine version changed":
+                status = "INVALID_OPPONENT_VERSION_CHANGE"
+            failure = dict(worker_id=None if slot is None else slot.index,
+                           status=status, error_type=type(exc).__name__)
+            if isinstance(exc, (SearchWorkerFailure, ProtocolError, APIError)):
+                failure["reason"] = str(exc)
+            report["failures"].append(failure)
+            if not stop.is_set() or status == "INVALID_OPPONENT_VERSION_CHANGE":
+                report.update(status=status, error_type=type(exc).__name__)
+                if "reason" in failure:
+                    report["reason"] = failure["reason"]
+            stop.set()
 
-    def check_version():
-        snapshot = _version_snapshot(client, start_date)
-        snapshot.update(completed_confirmation_hands=len(report["scores"]["main"]))
-        report["version_checks"].append(snapshot)
-        known = {row["gto_wizard_version"] for row in report["version_checks"]
-                 if row["gto_wizard_version"] is not None}
-        if len(known) > 1:
-            raise ProtocolError("Opponent engine version changed")
+    def check_owner(slot):
+        with lock:
+            current = slot.client.current
+            if current is None or owners.get(current.hand_id) != (slot.index, slot.ordinal):
+                raise ProtocolError("Worker does not own the current GTO hand")
+
+    def claim(slot, state):
+        with lock:
+            if state.hand_id in excluded_ids or state.hand_id in owners:
+                raise ProtocolError("Duplicate or previously excluded hand identity")
+            owners[state.hand_id] = (slot.index, slot.ordinal)
+            slot.hand_id = state.hand_id
+
+    def request_admitted(slot, method, path):
+        if method != "POST":
+            return
+        with lock:
+            if path == "/hands":
+                if slot.ordinal is None or slot.attempted == slot.completed:
+                    raise ProtocolError("New hand request has no durable reservation")
+                if slot.ordinal not in slot.issued_ordinals:
+                    ordinal = slot.ordinal
+                    journal.write("new_hand_http_intent", worker_id=slot.index, ordinal=ordinal)
+                    slot.issued_ordinals.add(ordinal)
+                    slot.issued += 1
+
+                    def undo_admission():
+                        with lock:
+                            slot.issued_ordinals.remove(ordinal)
+                            slot.issued -= 1
+                    return undo_admission
+            elif path.startswith("/hands/") and path.endswith("/act"):
+                check_owner(slot)
+                if path != f"/hands/{slot.hand_id}/act":
+                    raise ProtocolError("Action request addresses another worker's hand")
+            else:
+                raise ProtocolError("Unsupported GTO mutation")
+
+    def reserve_hand(slot, attempted):
+        with lock:
+            if stop.is_set():
+                raise BenchmarkCancelled("No reservation after another worker stopped")
+            if attempted != slot.attempted + 1 or attempted > slot.target or sum(s.attempted for s in slots) >= total:
+                raise ProtocolError("Global or per-worker fresh hand budget exhausted")
+            slot.attempted = attempted
+            slot.ordinal = slot.index * slot.target + attempted - 1
+            slot.hand_id = None
+            slot.phase = "new_hand"
+            journal.write("hand_reserved", worker_id=slot.index, ordinal=slot.ordinal,
+                          worker_attempt=attempted, global_attempt=sum(s.attempted for s in slots))
+            save()
+
+    def check_version(client, *, force=False):
+        nonlocal completed_since_version
+        # Only one request uses the account metadata endpoint at once, and only
+        # the calling worker's own idle transport is used.
+        with version_lock:
+            with lock:
+                if not force and (stop.is_set() or len(settled) - completed_since_version < 100):
+                    return
+                captured_count = len(settled)
+            snapshot = _version_snapshot(client, start_date)
+            with lock:
+                snapshot.update(completed_confirmation_hands=captured_count)
+                report["version_checks"].append(snapshot)
+                completed_since_version = captured_count
+                known = {row["gto_wizard_version"] for row in report["version_checks"]
+                         if row["gto_wizard_version"] is not None}
+                if len(known) > 1:
+                    raise ProtocolError("Opponent engine version changed")
+
+    def worker_loop(slot):
+        agent, client = slot.agent, slot.client
+        worker_journal = LockedJournal(journal, lock, slot.index)
+        try:
+            for local_ordinal in range(slot.target):
+                if stop.is_set():
+                    raise BenchmarkCancelled("Worker stopped before its next hand")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Benchmark wall budget exhausted")
+                agent.reset_hand()
+                before = agent.diagnostics()
+                hand_started = time.monotonic()
+                ordinal = slot.index * slot.target + local_ordinal
+                score, raw = collect_hand(client, agent, worker_journal,
+                    "main", "P368_advanced_search", ordinal)
+                if not math.isfinite(score) or not math.isfinite(raw):
+                    raise ProtocolError("Non-finite terminal score")
+                # A terminal POST already in flight remains part of the sample
+                # even if a different worker failed while the server computed.
+                with lock:
+                    check_owner(slot)
+                    if ordinal != slot.ordinal or ordinal in settled:
+                        raise ProtocolError("Duplicate hand settlement or ordinal")
+                    settled[ordinal] = (score, raw)
+                    slot.values.append((score, raw))
+                    slot.completed += 1
+                    slot.completed_records.extend(agent.hand_records)
+                    diagnostics = agent.diagnostics()
+                    slot.completed_diagnostics = diagnostics
+                    delta = {key: value - before.get(key, 0.) for key, value in diagnostics.items()}
+                    slot.phase = "done" if slot.completed == slot.target else "between_hands"
+                    save()
+                    results.write("hand_result", worker_id=slot.index, ordinal=ordinal,
+                        hand_id=slot.hand_id, hero=client.current.hero, aivat_bb=score, raw_bb=raw,
+                        wall_seconds=time.monotonic() - hand_started, search_diagnostics=delta,
+                        decision_timing=agent.hand_decision_timing(),
+                        decision_timing_by_street=timings_by_street(agent.hand_records))
+                if not stop.is_set():
+                    check_version(client)
+        except BenchmarkCancelled:
+            with lock:
+                if slot.phase != "done":
+                    slot.phase = "cancelled"
+        except BaseException as exc:
+            with lock:
+                slot.phase = "failed"
+            fail(exc, slot)
+        finally:
+            try:
+                slot.stopped = agent.close()
+                if not slot.stopped:
+                    fail(SearchWorkerFailure("INCOMPLETE_WORKER_SHUTDOWN", "Search worker did not stop"), slot)
+            except BaseException as exc:
+                slot.stopped = False
+                fail(exc, slot)
 
     try:
         journal = Journal(output / "hands.jsonl")
         results = Journal(output / "hand_results.jsonl")
         decision_results = Journal(output / "decision_times.jsonl")
-        client = (client_factory or client_for)("gtow", menu)
-        if client.provider != "gtow":
-            raise ValueError("Expected GTO Wizard client")
-        client.transport = DeadlineTransport(client.transport, deadline)
-        pending = client._in_progress()
-        report["excluded_existing_hand_ids"] = [parse_gtow(p, menu).hand_id for p in pending]
-        completed_ids.update(report["excluded_existing_hand_ids"])
-        client = HandBudget(client, total, on_reserve=reserve_hand)
-        check_version()
-        journal.write("policy", **identity, seed=ACTION_SEED, action_menu=list(menu))
+        raw_clients, transport_ids = [], set()
+        for slot in slots[:1] if preflight else slots:
+            client = (client_factory or client_for)("gtow", menu)
+            if client.provider != "gtow" or any(client is other for other in raw_clients):
+                raise ValueError("Expected a distinct GTO Wizard client per worker")
+            transport = client.transport
+            if isinstance(transport, JSONTransport) and id(transport) in transport_ids:
+                raise ValueError("Real GTO transports must be isolated per worker")
+            transport_ids.add(id(transport))
+            coordinated = CoordinatedTransport(transport, gate,
+                lambda method, path, slot=slot: request_admitted(slot, method, path))
+            client.transport = DeadlineTransport(coordinated, deadline)
+            budget = HandBudget(client, slot.target,
+                on_reserve=lambda attempted, slot=slot: reserve_hand(slot, attempted))
+            slot.client = OwnedHandClient(budget,
+                lambda state, slot=slot: claim(slot, state),
+                lambda slot=slot: check_owner(slot), stop)
+            raw_clients.append(client)
+        # Snapshot unknown prior hands once, before any worker can create a new
+        # hand; later recovery reads can legitimately contain other workers.
+        pending = slots[0].client._in_progress()
+        excluded_ids.update(parse_gtow(p, menu).hand_id for p in pending)
+        report["excluded_existing_hand_ids"] = sorted(excluded_ids)
+        check_version(slots[0].client, force=True)
+        journal.write("policy", **identity, seed=ACTION_SEED, action_menu=list(menu),
+                      workers=WORKERS, worker_seeds=design["worker_seeds"])
         if preflight:
             report["status"] = "PREFLIGHT_OK"
             return report
-        agent = SearchProcessAgent(spec, identity, deadline, worker_target=_worker_target)
-        report["workers_stopped"] = False
+        # Environment sanitization is process-global: finish all sequential
+        # spawn operations before starting any hand/HTTP coordinator threads.
+        for slot in slots:
+            slot.agent = SearchProcessAgent(spec, identity, deadline, worker_target=_worker_target,
+                                            seed=ACTION_SEED + slot.index, cancel_event=stop)
+            slot.stopped = False
+            report["workers_stopped"] = False
 
-        def record_decision(row):
-            current = client.current
-            decision_results.write("decision_result", **row, hand_ordinal=ordinal,
-                                   hand_id=None if current is None else current.hand_id)
-            save()
-        agent.on_decision = record_decision
+            def record_decision(row, slot=slot):
+                with lock:
+                    slot.phase = "decision"
+                    decision_results.write("decision_result", **row, worker_id=slot.index,
+                        hand_ordinal=slot.ordinal, hand_id=slot.hand_id)
+                    save()
+            slot.agent.on_decision = record_decision
+            slot.phase = "ready"
         report["status"] = "MAIN"
         save()
-        for ordinal in range(total):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Benchmark wall budget exhausted")
-            agent.reset_hand()
-            before = agent.diagnostics()
-            hand_started = time.monotonic()
-            score, raw = collect_hand(client, agent, journal, "main", "P368_advanced_search", ordinal)
-            if not math.isfinite(score) or not math.isfinite(raw):
-                raise ProtocolError("Non-finite terminal score")
-            hand_id = client.current.hand_id
-            if hand_id in completed_ids:
-                raise ProtocolError("Duplicate or previously excluded hand identity")
-            completed_ids.add(hand_id)
-            report["scores"]["main"].append(score)
-            report["raw"]["main"].append(raw)
-            report["unresolved_hand_attempt"] = False
-            completed_records.extend(agent.hand_records)
-            diagnostics = agent.diagnostics()
-            report["completed_search_diagnostics"] = diagnostics
-            delta = {key: value - before.get(key, 0.) for key, value in diagnostics.items()}
-            save()  # Preserve a known settlement even if the analytic journal fails.
-            results.write("hand_result", ordinal=ordinal, hand_id=hand_id, hero=client.current.hero,
-                aivat_bb=score, raw_bb=raw, wall_seconds=time.monotonic() - hand_started,
-                search_diagnostics=delta, decision_timing=agent.hand_decision_timing(),
-                decision_timing_by_street=timings_by_street(agent.hand_records))
-            if (ordinal + 1) % 100 == 0:
-                check_version()
-        check_version()
-        report["status"] = "COMPLETE"
-    except SearchWorkerFailure as exc:
-        report.update(status=exc.status, error_type=type(exc).__name__, reason=str(exc))
-    except TimeoutError:
-        report["status"] = "INCOMPLETE_TIME_LIMIT"
-    except APIError as exc:
-        report.update(status="INCOMPLETE_PROVIDER_ERROR", error_type=type(exc).__name__, reason=str(exc))
-    except (ProtocolError, ValueError, RuntimeError, OSError) as exc:
-        report.update(status="EVALUATION_ERROR", error_type=type(exc).__name__)
-        if isinstance(exc, ProtocolError):
-            report["reason"] = str(exc)
-        if str(exc) == "Opponent engine version changed":
-            report["status"] = "INVALID_OPPONENT_VERSION_CHANGE"
-    except BaseException:
-        report["status"] = "INTERRUPTED"
-        raise
+        executor = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="gtow-hand")
+        futures = [executor.submit(worker_loop, slot) for slot in slots]
+        for future in futures:
+            future.result()
+        if not stop.is_set():
+            check_version(slots[0].client, force=True)
+            if len(settled) != total or any(slot.completed != slot.target for slot in slots):
+                raise ProtocolError("Workers stopped before completing the fixed sample")
+            report["status"] = "COMPLETE"
+    except BaseException as exc:
+        fail(exc)
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
     finally:
-        if agent is not None:
-            report["workers_stopped"] = agent.close()
+        stop.set()
+        # Threads finish known in-flight POSTs and cancel any next decision or
+        # mutation. Real transport requests and recovery reads are bounded.
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        cleanup_errors = []
+        for slot in slots:
+            if slot.agent is not None:
+                try:
+                    slot.stopped = slot.agent.close()
+                except BaseException as exc:
+                    slot.stopped = False
+                    cleanup_errors.append(type(exc).__name__)
+        report["workers_stopped"] = all(slot.stopped for slot in slots)
         if not report["workers_stopped"]:
             report["status"] = "INCOMPLETE_WORKER_SHUTDOWN"
+        if cleanup_errors:
+            report["cleanup_error_types"] = cleanup_errors
         versions = [row["gto_wizard_version"] for row in report["version_checks"]
                     if row["completed_confirmation_hands"] > 0]
         known = {row["gto_wizard_version"] for row in report["version_checks"]
@@ -431,15 +806,16 @@ def run_benchmark(experiment, output, *, max_seconds=BENCHMARK_SECONDS,
         report["opponent_version_note"] = "Run-window account metadata only; the API does not attest a version for each hand"
         report["incomplete_sample_warning"] = (None if report["status"] in ("COMPLETE", "PREFLIGHT_OK") else
             "Missing or unfinished hands may bias partial scores; do not treat this as a completed benchmark")
-        for field, source in (("estimate", "scores"), ("raw_estimate", "raw")):
-            values = report[source]["main"]
-            if len(values) >= 2:
-                result = estimate(values, complete=False)
-                result.update(conclusion="descriptive_absolute_benchmark", confirmatory=False,
-                    full_fixed_sample=report["status"] == "COMPLETE" and len(values) == total)
-                report[field] = result
         try:
             save()
+            for name, source in (("estimate", "scores"), ("raw_estimate", "raw")):
+                values = report[source]["main"]
+                if len(values) >= 2:
+                    result = estimate(values, complete=False)
+                    result.update(conclusion="descriptive_absolute_benchmark", confirmatory=False,
+                        full_fixed_sample=report["status"] == "COMPLETE" and len(values) == total)
+                    report[name] = result
+            write_json(output / "report.json", report)
         finally:
             for handle in (journal, results, decision_results):
                 if handle is not None:

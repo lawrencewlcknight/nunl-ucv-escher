@@ -1,6 +1,8 @@
 """Real GTO wire adapters with isolated search processes and strict accounting."""
 import json
 import os
+import copy
+import threading
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -19,7 +21,7 @@ def cheap_worker(conn, spec, identity, seed, deadline):
     assert "GTO_WIZARD_API_KEY" not in os.environ
     assert all(os.environ.get(name) == "1" for name in
                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"))
-    assert seed == gtow.ACTION_SEED
+    assert gtow.ACTION_SEED <= seed < gtow.ACTION_SEED + 4
     conn.send(dict(event="ready", policy_sha256=identity["policy_sha256"], action_menu=DEFAULT_ACTION_MENU))
     decisions = resets = 0
     while True:
@@ -86,8 +88,72 @@ def read_rows(output, name):
     return [json.loads(row) for row in (output / name).read_text().splitlines()]
 
 
+class ThreadedServer:
+    """One fake account with four isolated games and globally unique IDs."""
+    def __init__(self, template):
+        self.template = template
+        self.servers, self.clients = [], []
+        self.requests = template.requests
+        self.lock = threading.RLock()
+        self.starts = 0
+        self.initial_number = template.number
+
+    def factory(self, provider, menu):
+        index = len(self.servers)
+        server = copy.copy(self.template)
+        server.requests = []
+        if index:
+            server.number, server.state = 0, None
+        self.servers.append(server)
+        account = self
+
+        class Transport:
+            def request(self, method, path, body=None):
+                with account.lock:
+                    account.requests.append((method, path, body))
+                    if path.startswith('/results?'):
+                        account.template.version_calls += 1
+                        return dict(gto_wizard_version=2 + int(
+                            account.template.version_change and account.template.version_calls > 1),
+                            total_hands=account.starts)
+                    if method == 'GET':
+                        return [account.payload(i, s.payload()) for i, s in enumerate(account.servers)
+                                if s.state is not None and not s.state.is_terminal()]
+                    if path == '/hands':
+                        account.starts += 1
+                        if account.starts == getattr(account.template, 'fail_start_number', None):
+                            raise AmbiguousOutcome('controlled uncertain hand start')
+                        payload = server.request(method, path, body)
+                        account.template.number = account.initial_number + account.starts
+                    else:
+                        local_id = int(path.split('/')[2]) - index * 10000
+                        payload = server.request(method, f'/hands/{local_id}/act', body)
+                    return account.payload(index, payload)
+
+        client = GTOWizardClient(action_menu=menu, transport=Transport())
+        self.clients.append(client)
+        return client
+
+    def payload(self, index, payload):
+        payload = dict(payload)
+        if not getattr(self.template, 'duplicate_ids', False):
+            payload['hand_id'] += index * 10000
+        return payload
+
+
+def parallel_factory(server):
+    account = ThreadedServer(server)
+    return account.factory
+
+
+@pytest.fixture(autouse=True)
+def fast_offline_request_spacing(monkeypatch):
+    # The global gate itself is covered with a controlled clock in its tests.
+    monkeypatch.setattr(gtow, 'MINIMUM_REQUEST_INTERVAL_SECONDS', 0., raising=False)
+
+
 def offline_run(policy, output, server, **kwargs):
-    return gtow.run_benchmark(policy, output, smoke=True, client_factory=factory(server),
+    return gtow.run_benchmark(policy, output, smoke=True, client_factory=parallel_factory(server),
                              _worker_target=kwargs.pop("_worker_target", cheap_worker), **kwargs)
 
 
@@ -103,7 +169,7 @@ def test_complete_real_wire_sample_has_distinct_aivat_raw_and_durable_metadata(p
             if method == "POST" and path == "/hands":
                 saved = json.loads((output / "report.json").read_text())
                 assert saved["unresolved_hand_attempt"]
-                assert saved["fresh_hand_attempts"] == self.number + 1
+                assert saved["fresh_hand_attempts"] >= self.number + 1
             return super().request(method, path, body)
 
     server = ReservedServer()
@@ -112,6 +178,7 @@ def test_complete_real_wire_sample_has_distinct_aivat_raw_and_durable_metadata(p
     assert report["fresh_hand_attempts"] == report["completed_confirmation_hands"] == 8
     assert report["confirmation_hands"] == report["total_hand_cap"] == 8
     assert report["completed_pilot_hands"] == 0 and not report["unresolved_hand_attempt"]
+    assert report["workers"] == report["session_count"] == report["concurrent_hands"] == 4
     assert report["primary_metric"] == "aivat_bb" and report["secondary_metric"] == "raw_bb"
     assert report["opponent_version_verified"]
     assert report["search_config"]["max_decision_seconds"] == 60
@@ -126,6 +193,10 @@ def test_complete_real_wire_sample_has_distinct_aivat_raw_and_durable_metadata(p
     assert sum(s["count"] for s in report["decision_timing_by_street"].values()) == 32
     hands, decisions = read_rows(output, "hand_results.jsonl"), read_rows(output, "decision_times.jsonl")
     assert len(hands) == 8 and len(decisions) == 32
+    # The audit journal records completion order; the report uses fixed sample
+    # ordinals so scheduling cannot change the correspondence between scores.
+    hands.sort(key=lambda row: row["ordinal"])
+    assert report["scored_hand_ordinals"] == [row["ordinal"] for row in hands]
     assert report["scores"]["main"] == [h["aivat_bb"] for h in hands]
     assert report["raw"]["main"] == [h["raw_bb"] for h in hands]
     assert report["scores"]["main"] != report["raw"]["main"]
@@ -172,17 +243,17 @@ def test_parent_rejects_stalled_late_or_illegal_action_and_stops_child(policy, t
     output = tmp_path / target.__name__
     report = offline_run(policy, output, server, _worker_target=target)
     assert report["status"] == status and report["workers_stopped"]
-    assert report["fresh_hand_attempts"] == 1 and report["completed_confirmation_hands"] == 0
+    assert 1 <= report["fresh_hand_attempts"] <= 4 and report["completed_confirmation_hands"] == 0
     assert report["unresolved_hand_attempt"] and report["incomplete_sample_warning"]
     assert not any(path.endswith("/act") for _, path, _ in server.requests)
-    assert report["decision_timing"]["attempt_count"] == 1
+    assert 1 <= report["decision_timing"]["attempt_count"] <= 4
     if target == stalled_worker:
         assert report["diagnostics_incomplete"]
-        assert report["decision_timing"]["censored_watchdog_count"] == 1
+        assert report["decision_timing"]["censored_watchdog_count"] >= 1
         assert report["decision_timing"]["mean_seconds"] is None
     else:
-        assert report["decision_timing"]["count"] == 1
-        assert report["decision_timing"]["failed_count"] == 1
+        assert report["decision_timing"]["count"] >= 1
+        assert report["decision_timing"]["failed_count"] >= 1
 
 
 def test_worker_identity_failure_precedes_first_mutation(policy, tmp_path):
@@ -197,26 +268,24 @@ def test_uncertain_new_hand_never_retried_or_counted_as_zero(policy, tmp_path):
     server = Server(ambiguous=True)
     report = offline_run(policy, tmp_path / "ambiguous", server)
     assert report["status"] == "INCOMPLETE_PROVIDER_ERROR" and report["workers_stopped"]
-    assert report["fresh_hand_attempts"] == 1 and report["completed_confirmation_hands"] == 0
+    assert 1 <= report["fresh_hand_attempts"] <= 4 and report["completed_confirmation_hands"] == 0
     assert report["estimate"] is report["raw_estimate"] is None
-    assert len([r for r in server.requests if r[0] == "POST"]) == 1
+    posts = [r for r in server.requests if r[0] == "POST"]
+    assert 1 <= len(posts) <= 4 and all(path == '/hands' for _, path, _ in posts)
     assert report["unresolved_hand_attempt"]
 
 
 def test_incomplete_scores_remain_exact_and_unfinished_hand_is_not_replaced(policy, tmp_path):
-    class Failing(ImmediateFold):
-        def request(self, method, path, body=None):
-            if path == "/hands" and self.number == 3:
-                self.requests.append((method, path, body))
-                raise AmbiguousOutcome("controlled uncertain fourth hand")
-            return super().request(method, path, body)
-    server = Failing()
+    server = ImmediateFold()
+    server.fail_start_number = 4
     report = offline_run(policy, tmp_path / "partial", server)
     assert report["status"] == "INCOMPLETE_PROVIDER_ERROR" and report["workers_stopped"]
-    assert report["fresh_hand_attempts"] == 4 and report["completed_confirmation_hands"] == 3
-    assert report["raw"]["main"] == [.5] * 3
-    assert report["scores"]["main"] == [.635] * 3
-    assert report["estimate"]["observations"] == [3] and not report["estimate"]["full_fixed_sample"]
+    completed = report["completed_confirmation_hands"]
+    assert 3 <= completed <= 6
+    assert completed < report["fresh_hand_attempts"] <= completed + 4
+    assert report["raw"]["main"] == [.5] * completed
+    assert report["scores"]["main"] == [.635] * completed
+    assert report["estimate"]["observations"] == [completed] and not report["estimate"]["full_fixed_sample"]
     assert report["decision_timing"]["count"] == 0
 
 
@@ -237,10 +306,12 @@ def test_missing_adjustment_or_duplicate_identity_not_scored(policy, tmp_path, m
             else:
                 payload["hand_id"] = 1
             return payload
-    report = offline_run(policy, tmp_path / mode, Invalid())
+    server = Invalid()
+    server.duplicate_ids = mode == 'duplicate_id'
+    report = offline_run(policy, tmp_path / mode, server)
     assert report["status"] == "EVALUATION_ERROR" and report["workers_stopped"]
     assert report["completed_confirmation_hands"] == int(mode == "duplicate_id")
-    assert report["fresh_hand_attempts"] == 1 + int(mode == "duplicate_id")
+    assert 1 + int(mode == "duplicate_id") <= report["fresh_hand_attempts"] <= 5
     assert report["unresolved_hand_attempt"]
 
 
@@ -265,8 +336,8 @@ def test_analytic_write_failure_preserves_known_settlement_and_stops_worker(poli
     monkeypatch.setattr(gtow.Journal, "write", fail)
     report = offline_run(policy, tmp_path / "io-error", ImmediateFold())
     assert report["status"] == "EVALUATION_ERROR" and report["workers_stopped"]
-    assert report["completed_confirmation_hands"] == report["fresh_hand_attempts"] == 1
-    assert report["raw"]["main"] == [.5] and not report["unresolved_hand_attempt"]
+    assert 1 <= report["completed_confirmation_hands"] <= report["fresh_hand_attempts"] <= 4
+    assert report["raw"]["main"] == [.5] * report["completed_confirmation_hands"]
 
 
 def test_real_spawned_agent_uses_pinned_checkpoint_and_returns_legal_preflop_action(policy, monkeypatch):
@@ -323,6 +394,7 @@ def test_production_loop_reserves_exactly_8000_hands_with_memory_only_client(pol
     class Agent:
         def __init__(self, *a, **k):
             self.records, self.hand_records = [], []
+            self.closed = False
         def reset_hand(self):
             pass
         def diagnostics(self):
@@ -331,35 +403,45 @@ def test_production_loop_reserves_exactly_8000_hands_with_memory_only_client(pol
             return gtow.empty_decision_timing()
         hand_decision_timing = decision_timing
         def close(self):
-            closed.append(True)
+            if not self.closed:
+                closed.append(True)
+                self.closed = True
             return True
     monkeypatch.setattr(gtow, "SearchProcessAgent", Agent)
+
+    clients = []
+    request_lock = threading.Lock()
 
     class Client:
         provider = "gtow"
         def __init__(self):
+            self.index = len(clients)
+            clients.append(self)
             self.number = 0
+            self.current = None
             self.transport = SimpleNamespace(request=lambda *a, **k: dict(
                 gto_wizard_version=2, total_hands=self.number))
         def _in_progress(self):
             return []
         def new_hand(self):
-            self.number += 1
-            assert persisted == dict(attempted=self.number, completed=self.number - 1, unresolved=True)
-            assert self.number <= 8000
-            self.current = SimpleNamespace(hand_id=self.number, hero=0)
+            with request_lock:
+                self.number += 1
+                issued = sum(c.number for c in clients)
+                assert persisted['attempted'] >= issued and persisted['unresolved']
+                assert self.number <= 2000 and issued <= 8000
+            self.current = SimpleNamespace(hand_id=self.index * 2000 + self.number, hero=0, terminal=True)
             return self.current
-    client = Client()
 
     def settle(client, agent, journal, phase, label, ordinal):
         assert phase == "main"
         client.new_hand()
         return .1, .05
     monkeypatch.setattr(gtow, "collect_hand", settle)
-    report = gtow.run_benchmark(policy, tmp_path / "production-cap", client_factory=lambda *a: client)
+    report = gtow.run_benchmark(policy, tmp_path / "production-cap", client_factory=lambda *a: Client())
     assert report["status"] == "COMPLETE" and report["workers_stopped"]
     assert report["confirmation_hands"] == report["total_hand_cap"] == report["fresh_hand_attempts"] == 8000
-    assert report["completed_confirmation_hands"] == client.number == 8000
+    assert report["completed_confirmation_hands"] == sum(c.number for c in clients) == 8000
+    assert len(clients) == 4 and all(c.number == 2000 for c in clients)
     assert report["completed_pilot_hands"] == 0 and report["scores"]["pilot"] == []
-    assert analytic_rows == list(range(8000)) and closed == [True]
+    assert sorted(analytic_rows) == list(range(8000)) and closed == [True] * 4
     assert report["estimate"]["full_fixed_sample"] and report["raw_estimate"]["full_fixed_sample"]

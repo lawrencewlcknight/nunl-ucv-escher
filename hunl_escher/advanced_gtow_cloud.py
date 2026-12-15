@@ -1,7 +1,7 @@
-"""Bounded, inference-only Batch worker for P368 advanced search versus GTO Wizard.
+"""Bounded four-worker Batch task for P368 advanced search versus GTO Wizard.
 
 The API key is read in the benchmark parent and passed directly to its HTTP
-client. It is never stored in the environment, search subprocess or reports.
+clients. It is never stored in the environment, search subprocesses or reports.
 """
 import argparse
 from contextlib import contextmanager
@@ -27,9 +27,11 @@ EXPERIMENT = benchmark.EXPERIMENT
 DEFAULT_SECRET_PROJECT = "clever-overview-399515"
 DEFAULT_GTO_SECRET = "gtowizard-benchmark-api-key"
 BENCHMARK_DESIGN = dict(provider="gtow", policy_hours=368, pilot_hands=0,
-    confirmation_hands=8000, total_hand_cap=8000, session_count=1, max_concurrent_http_requests=1,
-    search_workers=1, torch_threads_per_worker=1, request_timeout_seconds=180,
-    minimum_request_interval_seconds=.5, uncertain_post_retries=0,
+    confirmation_hands=8000, total_hand_cap=8000, session_count=4,
+    search_workers=4, hands_per_worker=2000, torch_threads_per_worker=1,
+    max_concurrent_http_requests=4, max_concurrent_http_requests_per_worker=1,
+    request_timeout_seconds=180, minimum_request_interval_seconds=.5,
+    request_interval_scope="global_request_start", uncertain_post_retries=0,
     decision_soft_limit_seconds=benchmark.DECISION_SOFT_LIMIT_SECONDS,
     decision_limit_seconds=benchmark.DECISION_LIMIT_SECONDS)
 
@@ -47,7 +49,7 @@ def ensure_setup_report(output, status):
         completed_pilot_hands=0, completed_confirmation_hands=0, fresh_hand_attempts=0,
         search_diagnostics={}, decision_timing=benchmark.empty_decision_timing(),
         completed_decision_timing=benchmark.empty_decision_timing(), estimate=None,
-        workers_stopped=True,
+        workers=4, hands_per_worker=2000, worker_summary=[], workers_stopped=True,
         reason="Benchmark did not start; no live hands were requested.")
     if "error_type" in status:
         report["error_type"] = status["error_type"]
@@ -140,7 +142,7 @@ def run_worker(workspace, source_uri, output_uri, *, secret_project=DEFAULT_SECR
 
     # Enclose publication too: its gcloud subprocesses must not inherit a key.
     with credential_free_environment(), publication(workspace, output_uri) as (output, status, stage):
-        status.update(workers=1, torch_threads_per_worker=1, task_max_hours=task_max_hours,
+        status.update(workers=4, hands_per_worker=2000, torch_threads_per_worker=1, task_max_hours=task_max_hours,
             benchmark_max_hours=max_hours, design=BENCHMARK_DESIGN,
             policy_design=benchmark.experiment_design(), secret_project=secret_project,
             decision_soft_limit_seconds=benchmark.DECISION_SOFT_LIMIT_SECONDS,
@@ -197,6 +199,8 @@ def run_worker(workspace, source_uri, output_uri, *, secret_project=DEFAULT_SECR
                  "search_diagnostics_scope", "completed_search_diagnostics", "decision_timing",
                  "completed_decision_timing", "estimate", "raw_estimate", "error_type", "reason",
                  "workers_stopped", "wall_seconds", "total_winnings_bb", "http_timing",
+                 "workers", "hands_per_worker", "worker_summary", "worker_progress",
+                 "unresolved_hand_attempts", "unresolved_hands", "coordinator_timing", "issued_new_hands",
                  "incomplete_sample_warning", "diagnostics_incomplete") if name in report}
             # Avoid echoing provider-controlled reason strings in process logs.
             print(json.dumps(dict(phase="benchmark", status=report["status"],

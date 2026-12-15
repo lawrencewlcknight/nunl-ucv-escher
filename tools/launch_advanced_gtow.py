@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the corrected-60s P368 advanced-search GTO Wizard Batch experiment."""
+"""Prepare four corrected-60s P368 search workers versus GTO Wizard on one VM."""
 import argparse
 import json
 from pathlib import Path
@@ -27,8 +27,8 @@ from launch_learning_check import source_archive
 from launch_advanced_slumbot import (BATCH_PATH, digest, plan_digest,
     submission_commands as base_submission_commands, verify_empty_prefix, verify_remote_manifest)
 
-RUNTIME_REVISION = 1
-DEFAULT_RUN_NAME = "hunl-p368-advanced-gtow-20261213"
+RUNTIME_REVISION = 2
+DEFAULT_RUN_NAME = "hunl-p368-advanced-gtow-parallel-20261214"
 DEFAULT_PROJECT = "praxis-citron-391817"
 DEFAULT_REGION = "us-central1"
 DEFAULT_BUCKET = "gs://praxis-citron-391817-fhp-escher-results/hunl"
@@ -50,7 +50,8 @@ def fixed_contract():
         expected_manifest_sha256=profile["manifest_sha256"], expected_policy_sha256=profile["policy_sha256"],
         source_objects={name: dict(record) for name, record in SOURCE_OBJECTS.items()},
         runtime_input_location="experiment_output_prefix/inputs",
-        machine="c4-standard-4", cpu_milli=4000, memory_mib=14000, workers=1,
+        machine="c4-standard-16", cpu_milli=16000, memory_mib=56000, workers=4,
+        hands_per_worker=2000,
         torch_threads_per_worker=1, disk_gb=50, provisioning_model="STANDARD", max_retry_count=0,
         publication_interval_seconds=120, publication_reserve_seconds=PUBLICATION_RESERVE_SECONDS,
         benchmark_max_hours=96, task_max_hours=100,
@@ -105,8 +106,8 @@ def make_job(plan):
               + "umask 077\n" + runtime)
     job = job_spec(script, plan["service_account"], boot_disk_gb=50,
         max_run_seconds=100 * 3600, labels={"purpose": "hunl-p368-advanced-gtow"})
-    job["taskGroups"][0]["taskSpec"]["computeResource"] = dict(cpuMilli=4000, memoryMib=14000)
-    job["allocationPolicy"]["instances"][0]["policy"]["machineType"] = "c4-standard-4"
+    job["taskGroups"][0]["taskSpec"]["computeResource"] = dict(cpuMilli=16000, memoryMib=56000)
+    job["allocationPolicy"]["instances"][0]["policy"]["machineType"] = "c4-standard-16"
     job["allocationPolicy"]["location"] = {"allowedLocations": ["regions/" + plan["region"]]}
     return job, script
 
@@ -128,8 +129,8 @@ def build_bundle(output, *, run_name=DEFAULT_RUN_NAME, project=DEFAULT_PROJECT,
     plan = dict(**fixed_contract(), project=project, region=region, service_account=service_account,
         secret_project=secret_project, gto_secret=gto_secret,
         job_name=run_name, uri=bucket.rstrip("/") + "/" + run_name, source_sha256="0" * 64,
-        interpretation="Fixed 8000-hand GTO Wizard benchmark of frozen P368 with corrected 60-second advanced turn/river search. No pilot. Per-hand AIVAT bb/100 is primary; raw bb/100 is secondary, each with a two-sided 95% interval. Prior policies and account aggregate scores are excluded. This is an absolute benchmark, not a paired improvement or exploitability test.",
-        runtime_rationale="One serial GTO session and one single-thread search subprocess on c4-standard-4. Keep 96h benchmark and 100h task caps; these are bounds, not a measured completion estimate.",
+        interpretation="Fixed 8000-hand GTO Wizard benchmark of frozen P368 with corrected 60-second advanced turn/river search. Four isolated hand/search contexts play 2000 hands each; at most four HTTP requests are in flight, one per worker, with globally paced request starts. No pilot. Per-hand AIVAT bb/100 is primary; raw bb/100 is secondary, each with a two-sided 95% interval. Prior policies and account aggregate scores are excluded. This is an absolute benchmark, not a paired improvement or exploitability test.",
+        runtime_rationale="Four single-thread search subprocesses on one c4-standard-16, with 2000 hands per worker. Planning estimate 12-24 hours from the corrected parallel Slumbot run; GTO trajectories, API latency and quota availability are unmeasured. Keep 96h benchmark and 100h task caps as bounds, not a completion estimate.",
         credentials="Read the named Secret Manager secret at runtime using the Batch service account. Cross-project secret access must already be granted; the launcher never copies keys or changes IAM. Search subprocesses receive no provider key.",
         cleanup="Batch releases worker resources. Reports and audit journal persist in Cloud Storage. No automatic retries or chat monitor.")
     validate_plan(plan)

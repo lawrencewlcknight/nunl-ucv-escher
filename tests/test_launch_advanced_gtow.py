@@ -57,7 +57,7 @@ def save_plan(launcher, output, plan):
     (output / "launch.json").write_text(json.dumps(plan))
 
 
-def test_offline_bundle_pins_corrected_search_one_worker_and_single_vm(tmp_path, launcher, monkeypatch):
+def test_offline_bundle_pins_corrected_search_four_workers_and_single_vm(tmp_path, launcher, monkeypatch):
     monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("Preparation must be offline"))
     output = tmp_path / "bundle"
     plan = launcher.build_bundle(output)
@@ -66,16 +66,22 @@ def test_offline_bundle_pins_corrected_search_one_worker_and_single_vm(tmp_path,
     assert plan["plan_sha256"] == launcher.plan_digest(plan)
     assert plan["project"] == "praxis-citron-391817" and plan["region"] == "us-central1"
     assert plan["service_account"] == "494844078624-compute@developer.gserviceaccount.com"
-    assert plan["runtime_revision"] == 1
+    assert plan["runtime_revision"] == 2
+    assert plan["job_name"] == "hunl-p368-advanced-gtow-parallel-20261214"
     assert plan["runtime_input_location"] == "experiment_output_prefix/inputs"
     assert set(plan["source_objects"]) == {"continuation.json", "P368.json", "P368.pkl"}
     assert plan["uri"].startswith("gs://praxis-citron-391817-fhp-escher-results/hunl/")
     assert plan["expected_policy_sha256"] == "7558dab48c6918b4b6d6acad29ae41069ffa9a3f8219468afb8f3d26183d7d98"
     assert plan["benchmark_design"]["pilot_hands"] == 0
     assert plan["benchmark_design"]["confirmation_hands"] == plan["benchmark_design"]["total_hand_cap"] == 8000
-    assert plan["benchmark_design"]["session_count"] == plan["workers"] == 1
+    assert plan["benchmark_design"]["session_count"] == plan["workers"] == 4
+    assert plan["benchmark_design"]["hands_per_worker"] == plan["hands_per_worker"] == 2000
+    assert plan["benchmark_design"]["search_workers"] == 4
+    assert plan["policy_design"]["workers"] == 4
     assert plan["torch_threads_per_worker"] == 1
-    assert plan["benchmark_design"]["max_concurrent_http_requests"] == 1
+    assert plan["benchmark_design"]["max_concurrent_http_requests"] == 4
+    assert plan["benchmark_design"]["max_concurrent_http_requests_per_worker"] == 1
+    assert plan["benchmark_design"]["request_interval_scope"] == "global_request_start"
     assert plan["benchmark_design"]["minimum_request_interval_seconds"] == .5
     assert plan["secret_project"] == "clever-overview-399515"
     assert plan["gto_secret"] == "gtowizard-benchmark-api-key"
@@ -87,11 +93,11 @@ def test_offline_bundle_pins_corrected_search_one_worker_and_single_vm(tmp_path,
     job = json.loads((output / "job.json").read_text())
     group = job["taskGroups"][0]
     assert group["taskCount"] == group["parallelism"] == group["taskCountPerNode"] == 1
-    assert group["taskSpec"]["computeResource"] == dict(cpuMilli=4000, memoryMib=14000)
+    assert group["taskSpec"]["computeResource"] == dict(cpuMilli=16000, memoryMib=56000)
     assert group["taskSpec"]["maxRunDuration"] == "360000s"
     assert group["taskSpec"]["maxRetryCount"] == 0
     policy = job["allocationPolicy"]["instances"][0]["policy"]
-    assert policy["machineType"] == "c4-standard-4" and policy["provisioningModel"] == "STANDARD"
+    assert policy["machineType"] == "c4-standard-16" and policy["provisioningModel"] == "STANDARD"
     assert policy["bootDisk"]["sizeGb"] == 50
     assert job["allocationPolicy"]["location"] == dict(allowedLocations=["regions/us-central1"])
     script = (output / "run.sh").read_text()
@@ -117,7 +123,7 @@ def test_shell_parses_and_existing_bundle_is_never_replaced(launcher, prepared):
     assert (output / "launch.json").read_bytes() == before
 
 
-@pytest.mark.parametrize("key,value", [("machine", "c4-standard-16"), ("workers", 4),
+@pytest.mark.parametrize("key,value", [("machine", "c4-standard-4"), ("workers", 1), ("hands_per_worker", 8000),
     ("task_max_hours", 101), ("benchmark_max_hours", 100), ("decision_soft_limit_seconds", 30),
     ("decision_watchdog_seconds", 60), ("max_retry_count", 1),
     ("expected_policy_sha256", "0" * 64), ("download_files", ["P368.pkl"])])
@@ -132,7 +138,9 @@ def test_rehashed_contract_change_cannot_reach_cloud(launcher, prepared, monkeyp
 
 @pytest.mark.parametrize("section,key,value", [("search_configuration", "early_search_enabled", True),
     ("benchmark_design", "confirmation_hands", 32000), ("benchmark_design", "session_count", 8),
-    ("benchmark_design", "minimum_request_interval_seconds", .1)])
+    ("benchmark_design", "minimum_request_interval_seconds", .1),
+    ("benchmark_design", "max_concurrent_http_requests", 1),
+    ("benchmark_design", "hands_per_worker", 8000)])
 def test_changed_search_or_api_budget_cannot_submit(launcher, prepared, monkeypatch, section, key, value):
     output, plan = prepared
     plan[section][key] = value
@@ -225,9 +233,10 @@ def test_input_staging_failure_never_submits_compute(launcher, prepared, monkeyp
     assert not any(command[1:4] == ["batch", "jobs", "submit"] for command in calls)
 
 
-def test_old_cross_project_runtime_is_rejected(launcher, prepared, monkeypatch):
+@pytest.mark.parametrize("old_revision", [0, 1])
+def test_old_serial_runtime_is_rejected(launcher, prepared, monkeypatch, old_revision):
     output, plan = prepared
-    plan["runtime_revision"] = 0
+    plan["runtime_revision"] = old_revision
     save_plan(launcher, output, plan)
     monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("Old runtime submitted"))
     with pytest.raises(ValueError, match="pinned P368"):

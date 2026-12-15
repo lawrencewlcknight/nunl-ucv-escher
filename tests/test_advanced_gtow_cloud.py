@@ -70,7 +70,12 @@ def test_setup_failure_publishes_zero_play_and_status_last(tmp_path, monkeypatch
     assert report["experiment"] == advanced_gtow.EXPERIMENT
     assert report["fresh_hand_attempts"] == report["completed_pilot_hands"] == 0
     assert report["workers_stopped"] is True
-    assert design["session_count"] == design["max_concurrent_http_requests"] == 1
+    assert report["workers"] == design["session_count"] == design["search_workers"] == 4
+    assert design["max_concurrent_http_requests"] == 4
+    assert design["max_concurrent_http_requests_per_worker"] == 1
+    assert design["hands_per_worker"] == report["hands_per_worker"] == 2000
+    assert design["request_interval_scope"] == "global_request_start"
+    assert design["minimum_request_interval_seconds"] == .5
     assert design["total_hand_cap"] == 8000
     assert design["decision_soft_limit_seconds"] == 60 and design["decision_limit_seconds"] == 75
     assert report["decision_timing"] == advanced_gtow.empty_decision_timing()
@@ -124,25 +129,31 @@ def worker(tmp_path, monkeypatch):
 def test_worker_uses_explicit_secret_project_memory_key_and_remaining_budget(worker, monkeypatch):
     monkeypatch.setenv("GTO_WIZARD_API_KEY", "pre-existing-value")
     monkeypatch.setenv("ADVANCED_GTOW_TASK_STARTED_UNIX", str(400000 - 6 * 3600))
-    seen, construction, transfers = [], [], []
+    seen, construction, transfers, clients = [], [], [], []
     def secret(project, name):
         assert "GTO_WIZARD_API_KEY" not in cloud.os.environ
         seen.append((project, name))
         return "test-secret-not-for-output"
     def client(**kwargs):
         construction.append(kwargs)
-        return "fake-gtow-client"
+        instance = object()
+        clients.append(instance)
+        return instance
     def transfer(*args):
         assert "GTO_WIZARD_API_KEY" not in cloud.os.environ
         transfers.append(args)
     report = dict(status="INCOMPLETE_TIME_LIMIT", completed_confirmation_hands=2300,
         completed_pilot_hands=0, fresh_hand_attempts=2300, workers_stopped=True,
-        estimate={"mean_bb100": 12.})
+        estimate={"mean_bb100": 12.}, workers=4, hands_per_worker=2000,
+        worker_summary=[dict(worker_id=0, completed_hands=600)],
+        worker_progress=[600, 600, 600, 500], unresolved_hand_attempts=[False] * 4)
     def benchmark(root, output, *, max_seconds, client_factory):
         assert root == worker[0] / "policy"
         assert max_seconds == 93.75 * 3600
         assert "GTO_WIZARD_API_KEY" not in cloud.os.environ
-        assert client_factory("gtow", ("fold", "call")) == "fake-gtow-client"
+        created = [client_factory("gtow", ("fold", "call")) for _ in range(4)]
+        assert len({id(client) for client in created}) == 4
+        assert created == clients
         with pytest.raises(ValueError, match="provider"):
             client_factory("slumbot", ())
         output.mkdir()
@@ -155,10 +166,11 @@ def test_worker_uses_explicit_secret_project_memory_key_and_remaining_budget(wor
     status = cloud.run_worker(*worker, secret_project="secret-project", gto_secret="specific-secret")
     assert status["status"] == report["status"] and status["benchmark"] == report
     assert seen == [("secret-project", "specific-secret")]
-    assert construction == [dict(api_key="test-secret-not-for-output", action_menu=("fold", "call"))]
+    assert construction == [dict(api_key="test-secret-not-for-output", action_menu=("fold", "call"))] * 4
     assert cloud.os.environ["GTO_WIZARD_API_KEY"] == "pre-existing-value"
     assert transfers and all("test-secret-not-for-output" not in str(row) for row in transfers)
-    assert status["workers"] == status["torch_threads_per_worker"] == 1
+    assert status["workers"] == 4 and status["torch_threads_per_worker"] == 1
+    assert status["hands_per_worker"] == 2000
     verification = json.loads((worker[0] / "results/source_verification.json").read_text())
     assert verification["policy_sha256"] == cloud.benchmark_profile(368)["policy_sha256"]
     assert verification["outer_iteration"] == 17331
