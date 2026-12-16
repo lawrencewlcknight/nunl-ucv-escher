@@ -33,7 +33,9 @@ def test_offline_bundle_pins_one_vm_12h_inclusive_and_fixed_sample(tmp_path, mon
     directory = tmp_path / "bundle"
     plan = mod.build_bundle(directory)
     assert plan["project"] == "praxis-citron-391817" and plan["region"] == "us-central1"
-    assert plan["evaluation_design"] == dict(workers=3, threads=16, pilot_groups=64, main_groups=800, seed=20261216, alpha=.05)
+    assert plan["evaluation_design"] == dict(workers=3, threads=16, pilot_groups=0, main_groups=864, seed=20261216, alpha=.05)
+    assert plan["runtime_revision"] == 2
+    assert not any(name.startswith("pilot.") for name in plan["download_files"])
     assert plan["plan_sha256"] == mod.plan_digest(plan)
     assert plan["source_sha256"] == mod.digest(directory / "source.tar.gz")
     job = json.loads((directory / "job.json").read_text())
@@ -91,7 +93,9 @@ def test_preparation_needs_no_site_packages_or_neural_imports(tmp_path):
 
 @pytest.mark.parametrize("key,value", [("workers", 4), ("task_max_seconds", 46800),
     ("memory_mib", 200000), ("decision_soft_limit_seconds", 30),
-    ("native_threads_per_worker", 1), ("expected_policy_sha256", "0" * 64)])
+    ("native_threads_per_worker", 1), ("expected_policy_sha256", "0" * 64),
+    ("runtime_revision", 1),
+    ("evaluation_design", dict(workers=3, threads=16, pilot_groups=64, main_groups=800, seed=20261216, alpha=.05))])
 def test_changed_contract_cannot_submit(tmp_path, monkeypatch, key, value):
     mod = launcher()
     directory = tmp_path / "bundle"
@@ -149,7 +153,7 @@ def test_snapshot_excludes_weights_logs_and_partial_journal_records(tmp_path):
     for name in cloud.ANALYTICS_FILES:
         (output / name).write_text('{"complete":true}\n')
     (output / "main.jsonl").write_text('{"complete":true}\n{"incomplete":')
-    for name in ("P368.pkl", "source.tar.gz", "batch-run.log", "weights.json"):
+    for name in ("P368.pkl", "source.tar.gz", "batch-run.log", "weights.json", "pilot.json", "pilot.jsonl"):
         (output / name).write_text("excluded")
     cloud.snapshot_analytics(output, snapshot)
     assert {path.name for path in snapshot.iterdir()} == set(cloud.ANALYTICS_FILES)
@@ -182,7 +186,7 @@ def test_runtime_deducts_setup_and_verification_within_twelve_hours(tmp_path, mo
     def evaluate(checkpoint, output, **kwargs):
         assert warmed
         assert kwargs["max_seconds"] == 11 * 3600 - 120 - 900
-        assert kwargs["pilot_groups"] == 64 and kwargs["main_groups"] == 800
+        assert kwargs["pilot_groups"] == 0 and kwargs["main_groups"] == 864
         assert kwargs["workers"] == 3 and kwargs["threads"] == 16
         assert kwargs["configurations"] == cloud.policy_configurations()
         return dict(status="INCOMPLETE_TIME_LIMIT", completed_main_groups=100,

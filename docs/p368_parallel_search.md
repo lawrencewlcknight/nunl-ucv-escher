@@ -14,12 +14,12 @@ deadline finalisation, rather than the archived deadline defect.
 | Torch and BLAS threads | One per match; no nested thread oversubscription |
 | Decision allowance | 60 seconds for both agents, including finalisation |
 | Outer decision watchdog | 75 seconds; this is a failure guard, not extra search time |
-| Engineering pilot | 64 duplicate pairs / 128 hands; excluded from primary estimate |
-| Main sample | Fixed 800 duplicate pairs / 1,600 hands |
+| Pilot phase | None; all hands belong to the main study |
+| Main sample | Fixed 864 duplicate pairs / 1,728 hands |
 | Statistical unit | Independent duplicate pair, with agents swapping seats |
 | Primary score | Candidate winnings against advanced search, bb/100 |
 | Interval | Two-sided 95% interval over duplicate-pair means |
-| Total task hard stop | 43,200 seconds, including setup, pilot, main play and publication |
+| Total task hard stop | 43,200 seconds, including setup, main play and publication |
 | Final publication reserve | 900 seconds inside that 12-hour cap |
 | Automatic task retries | Zero |
 
@@ -52,10 +52,12 @@ fallback for a failed native build or verification. Compilation and these
 checks are outside measured individual decisions, but inside the total task
 budget. The launcher bundles the native C++ sources and installs a compiler.
 
-The 64-pair pilot checks engineering behaviour. It does not choose the
-algorithm, adapt the main sample using win rate or stop on statistical
-significance. The main sample stays at 800 pairs regardless of the pilot
-score. This sample is small: a modest genuine gain may remain inconclusive.
+There is no pilot phase. The original 64 pilot pairs are included in the main
+sample, increasing it from 800 to 864 pairs without adding hands or extending
+the task budget. Every completed pair contributes to the main estimate from
+the start. The algorithm and sample size are fixed before play; results cannot
+adapt the sample or trigger stopping on statistical significance.
+This sample is small: a modest genuine gain may remain inconclusive.
 If time expires, the report explicitly distinguishes complete pairs, partial
 work and missing pairs. A time-censored subset is descriptive, not a definitive
 strength result. No automatic extension is permitted.

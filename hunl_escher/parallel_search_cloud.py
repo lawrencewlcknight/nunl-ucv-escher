@@ -20,15 +20,15 @@ import time
 from .benchmark_sources import benchmark_profile
 from .storage_transfer import run_transfer
 
-EXPERIMENT = "hunl_p368_parallel_advanced_search_exploratory_v1"
+EXPERIMENT = "hunl_p368_parallel_advanced_search_exploratory_v2"
 TASK_MAX_SECONDS = 12 * 3600
 PUBLICATION_INTERVAL = 120
 PUBLICATION_RESERVE_SECONDS = 900
 PUBLISHER_JOIN_SECONDS = 250
-EVALUATION_DESIGN = dict(workers=3, threads=16, pilot_groups=64,
-                         main_groups=800, seed=20261216, alpha=.05)
+EVALUATION_DESIGN = dict(workers=3, threads=16, pilot_groups=0,
+                         main_groups=864, seed=20261216, alpha=.05)
 ANALYTICS_FILES = (
-    "design.json", "plan.json", "pilot.json", "pilot.jsonl", "main.json", "main.jsonl",
+    "design.json", "plan.json", "main.json", "main.jsonl",
     "progress.json", "progress.jsonl", "report.json", "cloud_status.json",
     "source_verification.json", "backend_verification.json",
 )
@@ -114,7 +114,7 @@ def ensure_setup_report(output, status):
         return
     write_json(Path(output) / "report.json", dict(experiment=EXPERIMENT,
         status=status["status"], play_started=False, exploratory=True,
-        completed_pilot_groups=0, completed_main_groups=0, completed_hands=0,
+        completed_main_groups=0, completed_hands=0,
         workers_stopped=True, estimate=None, reason="Evaluation did not start.",
         error_type=status.get("error_type")))
 
@@ -218,7 +218,7 @@ def run_worker(workspace, source_uri, output_uri, *, workers=3, threads=16,
         if not isinstance(report, dict) or not isinstance(report.get("status"), str):
             raise ValueError("Evaluation must return an explicit completion status")
         status["evaluation"] = {key: report[key] for key in
-            ("status", "completed_groups", "completed_pilot_groups", "completed_main_groups",
+            ("status", "completed_groups", "completed_main_groups",
              "completed_hands", "missing_groups", "workers_stopped", "exploratory",
              "error_type", "reason") if key in report}
         stage(report["status"])

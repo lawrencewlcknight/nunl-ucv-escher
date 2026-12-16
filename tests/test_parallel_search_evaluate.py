@@ -1,4 +1,4 @@
-"""Fixed pilot exclusion, private views, exact actions and process watchdogs."""
+"""Main-only fixed sample, private views, exact actions and process watchdogs."""
 from contextlib import nullcontext
 from copy import deepcopy
 import json
@@ -36,14 +36,15 @@ def test_real_worker_loads_frozen_policy_plays_pairs_and_writes_final_reports(tm
     configurations['parallel']['solver_threads'] = 1
     output = tmp_path / 'results'
     result = run_evaluation(checkpoint, output, configurations=configurations,
-        workers=1, threads=1, pilot_groups=1, main_groups=2, max_seconds=30)
+        workers=1, threads=1, pilot_groups=0, main_groups=2, max_seconds=30)
     assert result['status'] == 'COMPLETE', result
     assert result['completed_groups'] == 2 and result['completed_hands'] == 4
     assert result['workers_stopped'] and not result['comparison_meaningful']
     assert result['result']['confirmatory'] is False
     assert sha256_file(checkpoint) == original
     assert json.loads((output / 'report.json').read_text()) == result
-    assert len((output / 'pilot.jsonl').read_text().splitlines()) == 1
+    assert not list(output.glob('pilot.*'))
+    assert 'pilot' not in result and 'pilot_excluded' not in result
     assert len((output / 'main.jsonl').read_text().splitlines()) == 2
 
 
@@ -116,7 +117,7 @@ def test_independent_deck_and_action_streams_and_alternating_execution_order():
     for draws in (0, 10000):
         game = ToyGame()
         value = duplicate_group(game, None, {arm: {} for arm in ARMS}, seed=7,
-            phase="pilot", group_id=1, factory=lambda arm, *args: Policy(arm, [], draws),
+            phase="main", group_id=1, factory=lambda arm, *args: Policy(arm, [], draws),
             guard=lambda _: nullcontext())
         assert value["execution_order"] == [1, 0]
         outputs.append((game.states[0].cards, value["mean_bb"]))
@@ -131,7 +132,7 @@ def test_measured_guard_rejects_action_even_when_native_call_delays_signal():
             clock.value += 75
             return result
     game = ToyGame()
-    result = duplicate_group(game, None, {arm: {} for arm in ARMS}, seed=1, phase="pilot",
+    result = duplicate_group(game, None, {arm: {} for arm in ARMS}, seed=1, phase="main",
         group_id=0, factory=lambda arm, *args: Slow(arm, []), clock=clock,
         guard=lambda _: nullcontext())
     assert not result["complete"] and "DecisionHardLimit" in result["error"]
@@ -219,17 +220,18 @@ class Clock:
 
 
 class Runner:
-    def __init__(self, clock, *, partial=False, searched=2, error=None, pilot_mean=100):
+    def __init__(self, clock, *, partial=False, searched=2, error=None):
         self.clock, self.partial, self.searched, self.error = clock, partial, searched, error
-        self.calls, self.closed, self.pilot_mean = [], False, pilot_mean
+        self.calls, self.closed = [], False
     def collect(self, phase, count, deadline):
+        assert phase == "main"
         self.calls.append((phase, count))
         self.clock.value += 2
-        count -= int(self.partial and phase == "main")
-        rows = [row(i, self.pilot_mean if phase == "pilot" else (-1) ** i, phase, self.searched)
+        count -= int(self.partial)
+        rows = [row(i, (-1) ** i, phase, self.searched)
                 for i in range(count)]
         partial = []
-        if self.partial and phase == "main":
+        if self.partial:
             missing = row(count, 9999, phase)
             missing.update(complete=False, legs_bb=[9999])
             partial.append(missing)
@@ -237,29 +239,63 @@ class Runner:
     def close(self): self.closed = True
 
 
-def test_fixed_main_never_adapts_to_pilot_score_variance_or_no_search(tmp_path):
-    for name, pilot_mean, searched in (("high", 100000, 2), ("low", -100000, 2), ("no_search", 0, 0)):
+def test_main_begins_immediately_and_all_completed_pairs_enter_inference(tmp_path):
+    for name, searched in (("searched", 2), ("no_search", 0)):
         clock = Clock()
-        runner = Runner(clock, pilot_mean=pilot_mean, searched=searched)
+        runner = Runner(clock, searched=searched)
         result = evaluate_with_runner(runner, tmp_path / name, identity={}, configurations={},
-            pilot_groups=2, main_groups=4, max_seconds=100, clock=clock)
+            main_groups=4, max_seconds=100, clock=clock)
         assert runner.closed and result["status"] == "COMPLETE"
-        assert runner.calls == [("pilot", 2), ("main", 4)]
+        assert runner.calls == [("main", 4)]
         assert result["result"]["bb_per_100"] == 0
-        assert result["plan"]["pilot_excluded"] and not result["plan"]["sample_adaptation"]
+        assert result["result"]["observations"] == [4]
+        assert result["plan"]["all_hands_main"] and not result["plan"]["sample_adaptation"]
         assert result["completed_hands"] == 8 and not result["main"]["result"]["confirmatory"]
+        assert not any("pilot" in key for key in result)
+        assert not list((tmp_path / name).glob("pilot.*"))
         if not searched:
-            assert result["pilot_no_search_observed"] and not result["comparison_meaningful"]
+            assert not result["comparison_meaningful"]
             assert result["result"]["conclusion"] == "search_comparison_not_demonstrated"
         design = json.loads((tmp_path / name / "design.json").read_text())
         assert design["decision_limit_seconds"] == 60 and design["hard_guard_seconds"] == 75
+        assert design["experiment"] == "hunl_p368_parallel_advanced_search_exploratory_v2"
+
+
+def test_default_main_target_includes_former_pilot_allocation(tmp_path):
+    clock = Clock()
+    runner = Runner(clock)
+    result = evaluate_with_runner(runner, tmp_path, identity={}, configurations={},
+        max_seconds=100, clock=clock)
+    assert runner.calls == [("main", 864)]
+    assert result["completed_groups"] == result["plan"]["planned_groups"] == 864
+    assert result["completed_hands"] == result["plan"]["planned_hands"] == 1728
+    assert result["result"]["observations"] == [864]
+
+
+@pytest.mark.parametrize("pilot_groups", [1, 64, -1, False, 0.0])
+def test_nonzero_or_invalid_pilot_configuration_fails_before_play(tmp_path, pilot_groups):
+    runner = Runner(Clock())
+    with pytest.raises(ValueError, match="no pilot"):
+        evaluate_with_runner(runner, tmp_path, identity={}, configurations={}, pilot_groups=pilot_groups)
+    assert runner.calls == [] and not list(tmp_path.iterdir())
+
+
+def test_public_entrypoint_rejects_pilot_before_loading_checkpoint_or_spawning(tmp_path, monkeypatch):
+    import hunl_escher.parallel_search_evaluate as evaluation
+    def forbidden(*args, **kwargs):
+        pytest.fail("Invalid pilot configuration must not create worker processes")
+    monkeypatch.setattr(evaluation, "HeadToHeadRunner", forbidden)
+    output = tmp_path / "results"
+    with pytest.raises(ValueError, match="no pilot"):
+        evaluation.run_evaluation(tmp_path / "absent.pkl", output, pilot_groups=64)
+    assert not output.exists()
 
 
 def test_partial_pair_excluded_from_score_but_retained_in_attempt_metrics(tmp_path):
     clock = Clock()
     runner = Runner(clock, partial=True)
     result = evaluate_with_runner(runner, tmp_path, identity={}, configurations={},
-        pilot_groups=2, main_groups=4, max_seconds=100, clock=clock)
+        main_groups=4, max_seconds=100, clock=clock)
     assert runner.closed and result["status"] == "INCOMPLETE_TIME_LIMIT"
     assert result["missing_groups"] == 1 and result["completed_hands"] == 6
     assert result["result"]["bb_per_100"] == pytest.approx(100 / 3)
@@ -269,13 +305,14 @@ def test_partial_pair_excluded_from_score_but_retained_in_attempt_metrics(tmp_pa
     assert result["result"]["conclusion"] == "incomplete_or_degenerate"
 
 
-def test_worker_error_stops_without_starting_main_and_report_is_written(tmp_path):
+def test_worker_error_preserves_main_results_and_report_is_written(tmp_path):
     clock = Clock()
     runner = Runner(clock, error="DecisionHardLimit: native call stuck")
     result = evaluate_with_runner(runner, tmp_path, identity={}, configurations={},
-        pilot_groups=2, main_groups=4, max_seconds=100, clock=clock)
+        main_groups=4, max_seconds=100, clock=clock)
     assert runner.closed and result["status"] == "EVALUATION_ERROR"
-    assert runner.calls == [("pilot", 2)]
+    assert runner.calls == [("main", 4)]
+    assert result["completed_groups"] == 4 and result["inference_label"] == "DESCRIPTIVE_INCOMPLETE"
     assert "DecisionHardLimit" in result["error"]
     assert (tmp_path / "report.json").exists()
 
@@ -300,13 +337,12 @@ def spawn_toy_worker(worker_id, tasks, messages, checkpoint, configurations):
             messages.put((worker_id, "result", row(group_id, group_id, phase)))
 
 
-def test_spawn_workers_reused_between_pilot_and_main_then_stopped():
+def test_spawn_workers_play_main_pairs_then_stopped():
     runner = HeadToHeadRunner("toy", {}, 2, 7, worker_target=spawn_toy_worker)
     try:
-        pilot = runner.collect("pilot", 2, time.monotonic() + 15)
         main = runner.collect("main", 4, time.monotonic() + 15)
-        assert len(pilot["rows"]) == 2 and len(main["rows"]) == 4
-        assert not pilot["error"] and not main["error"]
+        assert len(main["rows"]) == 4
+        assert not main["error"]
     finally:
         runner.close()
     assert all(not process.is_alive() for process in runner.processes.values())
@@ -315,7 +351,7 @@ def test_spawn_workers_reused_between_pilot_and_main_then_stopped():
 @pytest.mark.parametrize("checkpoint,error", [("stuck", "DecisionHardLimit"), ("crash", "exited unexpectedly")])
 def test_parent_watchdog_or_dead_process_terminates_without_retry(checkpoint, error):
     runner = HeadToHeadRunner(checkpoint, {}, 1, 7, worker_target=spawn_toy_worker)
-    result = runner.collect("pilot", 2, time.monotonic() + 15)
+    result = runner.collect("main", 2, time.monotonic() + 15)
     assert runner.closed and error in result["error"]
     assert not result["rows"] and len(result["partial"]) == 1
     assert all(not process.is_alive() for process in runner.processes.values())
@@ -323,6 +359,6 @@ def test_parent_watchdog_or_dead_process_terminates_without_retry(checkpoint, er
 
 def test_overall_deadline_terminates_unresponsive_spawn_worker():
     runner = HeadToHeadRunner("overall", {}, 1, 7, worker_target=spawn_toy_worker)
-    result = runner.collect("pilot", 2, time.monotonic() + .1)
+    result = runner.collect("main", 2, time.monotonic() + .1)
     assert runner.closed and not result["rows"]
     assert all(not process.is_alive() for process in runner.processes.values())

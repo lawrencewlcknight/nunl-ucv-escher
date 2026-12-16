@@ -18,7 +18,7 @@ from hunl_escher.parallel_search_cloud import (ANALYTICS_FILES, EVALUATION_DESIG
     PUBLICATION_INTERVAL, PUBLICATION_RESERVE_SECONDS, TASK_MAX_SECONDS, policy_configurations)
 from batch_runtime import bootstrap, job_spec
 
-RUNTIME_REVISION = 1
+RUNTIME_REVISION = 2
 DEFAULT_RUN_NAME = "hunl-p368-parallel-advanced-search-20261216"
 DEFAULT_PROJECT = "praxis-citron-391817"
 DEFAULT_REGION = "us-central1"
@@ -65,7 +65,7 @@ def fixed_contract():
         disk_gb=100, provisioning_model="STANDARD", max_retry_count=0,
         task_max_seconds=TASK_MAX_SECONDS, publication_interval_seconds=PUBLICATION_INTERVAL,
         publication_reserve_seconds=PUBLICATION_RESERVE_SECONDS,
-        task_budget_includes="bootstrap, dependencies, policy download, compilation, verification, pilot, main evaluation and publication",
+        task_budget_includes="bootstrap, dependencies, policy download, compilation, verification, main evaluation and publication",
         decision_soft_limit_seconds=60, decision_watchdog_seconds=75,
         evaluation_design=dict(EVALUATION_DESIGN), configurations=policy_configurations(),
         download_files=list(ANALYTICS_FILES))
@@ -143,7 +143,7 @@ def build_bundle(output, *, run_name=DEFAULT_RUN_NAME, project=DEFAULT_PROJECT,
                  region=DEFAULT_REGION, bucket=DEFAULT_BUCKET, service_account=DEFAULT_SERVICE_ACCOUNT):
     plan = dict(**fixed_contract(), project=project, region=region, service_account=service_account,
         job_name=run_name, uri=bucket.rstrip("/") + "/" + run_name, source_sha256="0" * 64,
-        interpretation="Exploratory fixed 800 duplicated-deal comparison of P368 parallel compiled search versus corrected original advanced search. Both have 60-second decisions. The 64-pair engineering pilot is excluded and cannot select the main sample or algorithm. Completed pairs, partial work and all incompleteness are reported; partial samples are descriptive only. This is neither an external Slumbot test nor an exploitability guarantee.",
+        interpretation="Exploratory fixed 864 duplicate-pair (1728-hand) comparison of P368 parallel compiled search versus corrected original advanced search. Both have 60-second decisions. There is no pilot phase: all hands belong to the main study, and every complete pair contributes to its estimate. Completed pairs, partial work and all incompleteness are reported; partial samples are descriptive only. This is neither an external Slumbot test nor an exploitability guarantee.",
         runtime_rationale="One c4-standard-48 runs three concurrent matches with up to 16 cooperating native solver threads each; Torch and BLAS remain single-threaded. 12 hours includes setup and verification. Evaluation stops 900 seconds before the hard task limit to publish results. Provisioning delay is additional.",
         cleanup="Batch releases worker resources. Analytical results persist in private Cloud Storage. No automatic retries, automatic extension or chat monitor.")
     validate_plan(plan)

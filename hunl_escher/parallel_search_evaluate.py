@@ -1,9 +1,9 @@
 """Fixed exploratory duplicate-deal comparison of compiled and advanced search.
 
-The excluded engineering pilot never changes the fixed main sample. A completed
-two-hand pair is the statistical observation; incomplete time-censored results
-are descriptive. Each worker plays one match with up to 16 cooperating native
-solver threads, while its Torch and BLAS pools remain single-threaded.
+Every scheduled hand belongs to the fixed main study. A completed two-hand pair
+is the statistical observation; incomplete time-censored results are descriptive.
+Each worker plays one match with up to 16 cooperating native solver threads,
+while its Torch and BLAS pools remain single-threaded.
 """
 from __future__ import annotations
 
@@ -29,12 +29,13 @@ from .search_evaluate import _sample_action, _write_json
 ARMS = ("parallel", "advanced")
 DECISION_SECONDS = 60.
 HARD_DECISION_SECONDS = 75.
-DEFAULT_PILOT_GROUPS = 64
-DEFAULT_MAIN_GROUPS = 800
+DEFAULT_PILOT_GROUPS = 0
+DEFAULT_MAIN_GROUPS = 864
 INFERENCE_CAVEAT = (
     "Exploratory engineering comparison, not a powered confirmatory trial. Positive bb/100 "
     "means parallel search beats corrected advanced search. The independent observation "
-    "averages two seat-swapped hands sharing one deal. Pilot hands are excluded. The "
+    "averages two seat-swapped hands sharing one deal. Every scheduled hand belongs to "
+    "the main study, and every completed duplicate pair enters inference. The "
     "fixed main target never changes based on score, variance or throughput. A time-limited "
     "incomplete sample may preferentially contain shorter hands; its interval is descriptive."
 )
@@ -123,7 +124,7 @@ def duplicate_group(game, blueprint, configurations, *, seed, phase, group_id,
                     deadline=math.inf, factory=search_factory, clock=time.monotonic,
                     progress=None, guard=decision_guard):
     """Policies receive private DecisionViews, never the underlying dealt state."""
-    if phase not in ("pilot", "main") or seed < 0 or group_id < 0:
+    if phase != "main" or seed < 0 or group_id < 0:
         raise ValueError("Invalid evaluation stream identity")
     streams = np.random.SeedSequence([seed, int(phase == "main"), group_id]).spawn(7)
     deck = np.random.default_rng(streams[0]).permutation(52)[:9]
@@ -328,6 +329,8 @@ class HeadToHeadRunner:
                     os.environ[name] = value
 
     def collect(self, phase, count, deadline):
+        if phase != "main":
+            raise ValueError("Only main-study pairs are supported")
         started = time.monotonic()
         rows, pending, latest, next_id, error = [], {}, {}, 0, None
         while (next_id < count or pending) and time.monotonic() < deadline:
@@ -422,7 +425,9 @@ def _save_collection(output, phase, collection, *, complete=False, alpha=.05):
 
 
 def _validate(workers, threads, seed, pilot_groups, main_groups, max_seconds, alpha):
-    if any(type(v) is not int or v < 1 for v in (workers, threads, pilot_groups, main_groups)):
+    if type(pilot_groups) is not int or pilot_groups != 0:
+        raise ValueError("This experiment has no pilot phase; all pairs belong to the main study")
+    if any(type(v) is not int or v < 1 for v in (workers, threads, main_groups)):
         raise ValueError("Worker, thread and fixed pair counts must be positive integers")
     if type(seed) is not int or seed < 0 or main_groups < 2:
         raise ValueError("Nonnegative seed and at least two main pairs required")
@@ -442,10 +447,10 @@ def evaluate_with_runner(runner, output, *, identity, configurations, workers=3,
         raise FileExistsError("Evaluation analysis already exists; no automatic resume or retry")
     started, rows = clock(), []
     deadline = started + max_seconds
-    plan = dict(pilot_groups=pilot_groups, pilot_hands=2 * pilot_groups, pilot_excluded=True,
-        planned_groups=main_groups, planned_hands=2 * main_groups, exploratory=True,
+    plan = dict(planned_groups=main_groups, planned_hands=2 * main_groups, exploratory=True,
+        all_hands_main=True,
         sample_adaptation=False, stopping_rule="fixed main target or remaining wall budget; no score-dependent stopping")
-    design = dict(experiment="parallel_search_exploratory_direct_v1", identity=identity,
+    design = dict(experiment="hunl_p368_parallel_advanced_search_exploratory_v2", identity=identity,
         source_metadata=source_metadata, configurations=configurations, workers=workers,
         native_threads_per_worker=threads, torch_threads_per_worker=1, blas_threads_per_worker=1,
         seed=seed, alpha=alpha, max_seconds=max_seconds, plan=plan,
@@ -463,29 +468,20 @@ def evaluate_with_runner(runner, output, *, identity, configurations, workers=3,
         with (output / "progress.jsonl").open("a") as handle:
             handle.write(json.dumps(value, allow_nan=False) + "\n")
     runner.callback = progress
-    report = dict(status="INCOMPLETE_PILOT", plan=plan, pilot_excluded=True,
+    report = dict(status="INCOMPLETE_TIME_LIMIT", plan=plan,
         identity=identity, source_metadata=source_metadata, configurations=configurations,
         missing_groups=main_groups, partial_groups=[])
     try:
-        pilot = runner.collect("pilot", pilot_groups, deadline)
-        report["pilot"] = _save_collection(output, "pilot", pilot,
-            complete=len(pilot["rows"]) == pilot_groups and not pilot.get("error"), alpha=alpha)
-        if pilot.get("error"):
-            report.update(status="EVALUATION_ERROR", error=pilot["error"])
-        elif len(pilot["rows"]) != pilot_groups:
-            report["missing_pilot_groups"] = pilot_groups - len(pilot["rows"])
-        else:
-            report["pilot_no_search_observed"] = not report["pilot"]["comparison_meaningful"]
-            main = runner.collect("main", main_groups, deadline)
-            runner.close()
-            rows = main["rows"]
-            report.update(missing_groups=main_groups - len(rows), partial_groups=main.get("partial", []),
-                status="EVALUATION_ERROR" if main.get("error") else
-                    "COMPLETE" if len(rows) == main_groups else "INCOMPLETE_TIME_LIMIT")
-            if main.get("error"):
-                report["error"] = main["error"]
-            report["main"] = _save_collection(output, "main", main,
-                complete=report["status"] == "COMPLETE", alpha=alpha)
+        main = runner.collect("main", main_groups, deadline)
+        runner.close()
+        rows = main["rows"]
+        report.update(missing_groups=main_groups - len(rows), partial_groups=main.get("partial", []),
+            status="EVALUATION_ERROR" if main.get("error") else
+                "COMPLETE" if len(rows) == main_groups else "INCOMPLETE_TIME_LIMIT")
+        if main.get("error"):
+            report["error"] = main["error"]
+        report["main"] = _save_collection(output, "main", main,
+            complete=report["status"] == "COMPLETE", alpha=alpha)
     except Exception as exc:
         report.update(status="EVALUATION_ERROR", error=f"{type(exc).__name__}: {exc}")
     finally:
