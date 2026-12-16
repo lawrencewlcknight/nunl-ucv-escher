@@ -360,6 +360,15 @@ on one `c4-standard-16` in Praxis/us-central1. One shared HTTP coordinator
 serializes requests across the four private sessions; reports preserve exact
 hand accounting and per-decision timings.
 
+The [compiled parallel-solver Slumbot experiment](docs/P368_COMPILED_SLUMBOT_BATCH.md)
+plays 4,000 private hands with the unchanged solver and configuration from the
+completed P368 parallel-search comparison. Three sessions run concurrently on
+one `c4-standard-24`, sharing its 24 vCPUs while retaining 16 native search threads
+per session and 60-second decisions. Reports record CPU usage and search work;
+equal search throughput to the larger reference machine has not been established.
+All hands belong to the main sample; one shared coordinator paces HTTP requests.
+Its benchmark/task caps are 24/26 hours, with no retries or automatic launch.
+
 The separate [P368 advanced-search Slumbot experiment](docs/P368_ADVANCED_SLUMBOT_BATCH.md)
 plays 8,000 private hands with no pilot using the same frozen P368 plus advanced
 turn/river search. At a 30-second cooperative decision deadline it falls back to
