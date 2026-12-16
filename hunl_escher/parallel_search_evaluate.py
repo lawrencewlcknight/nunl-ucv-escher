@@ -328,12 +328,16 @@ class HeadToHeadRunner:
                 else:
                     os.environ[name] = value
 
-    def collect(self, phase, count, deadline):
+    def collect(self, phase, count, deadline, *, group_start=0):
         if phase != "main":
             raise ValueError("Only main-study pairs are supported")
+        _validate_group_start(group_start)
+        if type(count) is not int or count < 1:
+            raise ValueError("Pair count must be a positive integer")
         started = time.monotonic()
-        rows, pending, latest, next_id, error = [], {}, {}, 0, None
-        while (next_id < count or pending) and time.monotonic() < deadline:
+        group_stop = group_start + count
+        rows, pending, latest, next_id, error = [], {}, {}, group_start, None
+        while (next_id < group_stop or pending) and time.monotonic() < deadline:
             while True:
                 try:
                     worker_id, event, value = self.progress.get_nowait()
@@ -375,16 +379,16 @@ class HeadToHeadRunner:
                     break
             if error:
                 break
-            while self.available and next_id < count and time.monotonic() < deadline:
+            while self.available and next_id < group_stop and time.monotonic() < deadline:
                 worker_id = min(self.available)
                 self.available.remove(worker_id)
                 pending[worker_id] = next_id
                 self.queues[worker_id].put((self.seed, phase, next_id, deadline))
                 next_id += 1
-            if next_id < count or pending:
+            if next_id < group_stop or pending:
                 time.sleep(min(.01, max(0, deadline - time.monotonic())))
         return self._finish_collection(rows, pending, latest, phase, started, error,
-            stop=bool(error or pending or next_id < count))
+            stop=bool(error or pending or next_id < group_stop))
 
     def _finish_collection(self, rows, pending, latest, phase, started, error, *, stop):
         partial = [latest.get(group_id, dict(group_id=group_id, phase=phase, complete=False,
@@ -424,7 +428,13 @@ def _save_collection(output, phase, collection, *, complete=False, alpha=.05):
     return summary
 
 
-def _validate(workers, threads, seed, pilot_groups, main_groups, max_seconds, alpha):
+def _validate_group_start(group_start):
+    if type(group_start) is not int or group_start < 0:
+        raise ValueError("group_start must be a nonnegative integer")
+
+
+def _validate(workers, threads, seed, pilot_groups, main_groups, max_seconds, alpha, group_start=0):
+    _validate_group_start(group_start)
     if type(pilot_groups) is not int or pilot_groups != 0:
         raise ValueError("This experiment has no pilot phase; all pairs belong to the main study")
     if any(type(v) is not int or v < 1 for v in (workers, threads, main_groups)):
@@ -438,9 +448,9 @@ def _validate(workers, threads, seed, pilot_groups, main_groups, max_seconds, al
 def evaluate_with_runner(runner, output, *, identity, configurations, workers=3, threads=16,
                          seed=20261216, pilot_groups=DEFAULT_PILOT_GROUPS,
                          main_groups=DEFAULT_MAIN_GROUPS, max_seconds=10 * 3600,
-                         alpha=.05, source_metadata=None, clock=time.monotonic):
+                         alpha=.05, source_metadata=None, group_start=0, clock=time.monotonic):
     from .advanced_search import DEADLINE_FINALIZATION_REVISION
-    _validate(workers, threads, seed, pilot_groups, main_groups, max_seconds, alpha)
+    _validate(workers, threads, seed, pilot_groups, main_groups, max_seconds, alpha, group_start)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     if any((output / name).exists() for name in ("design.json", "report.json", "pilot.jsonl", "main.jsonl")):
@@ -450,6 +460,8 @@ def evaluate_with_runner(runner, output, *, identity, configurations, workers=3,
     plan = dict(planned_groups=main_groups, planned_hands=2 * main_groups, exploratory=True,
         all_hands_main=True,
         sample_adaptation=False, stopping_rule="fixed main target or remaining wall budget; no score-dependent stopping")
+    if group_start:
+        plan.update(group_start=group_start, group_stop_exclusive=group_start + main_groups)
     design = dict(experiment="hunl_p368_parallel_advanced_search_exploratory_v2", identity=identity,
         source_metadata=source_metadata, configurations=configurations, workers=workers,
         native_threads_per_worker=threads, torch_threads_per_worker=1, blas_threads_per_worker=1,
@@ -472,7 +484,8 @@ def evaluate_with_runner(runner, output, *, identity, configurations, workers=3,
         identity=identity, source_metadata=source_metadata, configurations=configurations,
         missing_groups=main_groups, partial_groups=[])
     try:
-        main = runner.collect("main", main_groups, deadline)
+        main = (runner.collect("main", main_groups, deadline, group_start=group_start)
+                if group_start else runner.collect("main", main_groups, deadline))
         runner.close()
         rows = main["rows"]
         report.update(missing_groups=main_groups - len(rows), partial_groups=main.get("partial", []),
@@ -490,11 +503,16 @@ def evaluate_with_runner(runner, output, *, identity, configurations, workers=3,
         report.update(elapsed_seconds=clock() - started, max_seconds=max_seconds,
             workers_stopped=True, exploratory=True,
             attempt_diagnostics=report.get("main", {}).get("attempts", _diagnostics([])))
+        if group_start:
+            report.update(group_start=group_start, group_stop_exclusive=group_start + main_groups,
+                missing_group_ids=sorted(set(range(group_start, group_start + main_groups))
+                                         - {row["group_id"] for row in rows}))
         _write_json(output / "report.json", report)
     return report
 
 
-def run_evaluation(checkpoint, output, *, configurations=None, workers=3, threads=16, **kwargs):
+def run_evaluation(checkpoint, output, *, configurations=None, workers=3, threads=16,
+                   group_start=0, **kwargs):
     from .advanced_search import AdvancedSearchConfig
     from .parallel_search import ParallelSearchConfig
     from .checkpointing import sha256_file
@@ -509,11 +527,11 @@ def run_evaluation(checkpoint, output, *, configurations=None, workers=3, thread
         raise ValueError("Both arms require the same 60-second decision allowance")
     _validate(workers, threads, kwargs.get("seed", 20261216),
         kwargs.get("pilot_groups", DEFAULT_PILOT_GROUPS), kwargs.get("main_groups", DEFAULT_MAIN_GROUPS),
-        kwargs.get("max_seconds", 10 * 3600), kwargs.get("alpha", .05))
+        kwargs.get("max_seconds", 10 * 3600), kwargs.get("alpha", .05), group_start)
     identity = dict(checkpoint_sha256=sha256_file(checkpoint), frozen=True)
     runner = HeadToHeadRunner(checkpoint, configurations, workers, kwargs.get("seed", 20261216), threads)
     try:
         return evaluate_with_runner(runner, output, identity=identity, configurations=configurations,
-                                    workers=workers, threads=threads, **kwargs)
+                                    workers=workers, threads=threads, group_start=group_start, **kwargs)
     finally:
         runner.close()

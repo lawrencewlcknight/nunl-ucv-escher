@@ -124,6 +124,28 @@ def test_independent_deck_and_action_streams_and_alternating_execution_order():
     assert outputs[0] == outputs[1]
 
 
+def test_continuation_ids_preserve_original_deal_policy_and_action_streams():
+    game, seeds = ToyGame(), []
+    class MixedPolicy(Policy):
+        def action_probabilities_from_view(self, view, *, decision_deadline):
+            super().action_probabilities_from_view(view, decision_deadline=decision_deadline)
+            return {0: .5, 1: .5}
+    def factory(arm, game, blueprint, config, seed):
+        seeds.append((arm, seed))
+        return MixedPolicy(arm, [])
+    value = duplicate_group(game, None, {arm: {} for arm in ARMS}, seed=20261216,
+        phase="main", group_id=864, factory=factory, guard=lambda _: nullcontext())
+    assert value["complete"]
+    streams = np.random.SeedSequence([20261216, 1, 864]).spawn(7)
+    expected_deck = np.random.default_rng(streams[0]).permutation(52)[:9].tolist()
+    expected_seeds = [(arm, int(streams[1 + 2 * index + seat].generate_state(1, dtype=np.uint64)[0]))
+                      for seat in (0, 1) for index, arm in enumerate(ARMS)]
+    expected_actions = [1 if np.random.default_rng(streams[5 + actor]).random() < .5 else 175
+                        for actor in (0, 1)]
+    assert seeds == expected_seeds
+    assert all(state.cards == expected_deck and state.actions == expected_actions for state in game.states)
+
+
 def test_measured_guard_rejects_action_even_when_native_call_delays_signal():
     clock = Clock()
     class Slow(Policy):
@@ -223,16 +245,16 @@ class Runner:
     def __init__(self, clock, *, partial=False, searched=2, error=None):
         self.clock, self.partial, self.searched, self.error = clock, partial, searched, error
         self.calls, self.closed = [], False
-    def collect(self, phase, count, deadline):
+    def collect(self, phase, count, deadline, *, group_start=0):
         assert phase == "main"
-        self.calls.append((phase, count))
+        self.calls.append((phase, count, group_start) if group_start else (phase, count))
         self.clock.value += 2
         count -= int(self.partial)
         rows = [row(i, (-1) ** i, phase, self.searched)
-                for i in range(count)]
+                for i in range(group_start, group_start + count)]
         partial = []
         if self.partial:
-            missing = row(count, 9999, phase)
+            missing = row(group_start + count, 9999, phase)
             missing.update(complete=False, legs_bb=[9999])
             partial.append(missing)
         return dict(rows=rows, partial=partial, seconds=2, error=self.error)
@@ -270,6 +292,46 @@ def test_default_main_target_includes_former_pilot_allocation(tmp_path):
     assert result["completed_groups"] == result["plan"]["planned_groups"] == 864
     assert result["completed_hands"] == result["plan"]["planned_hands"] == 1728
     assert result["result"]["observations"] == [864]
+
+
+def test_continuation_plays_only_new_absolute_ids_and_reports_range(tmp_path):
+    clock = Clock()
+    runner = Runner(clock)
+    result = evaluate_with_runner(runner, tmp_path, identity={}, configurations={},
+        group_start=864, main_groups=1136, max_seconds=100, clock=clock)
+    assert runner.calls == [("main", 1136, 864)]
+    assert result["status"] == "COMPLETE" and result["completed_hands"] == 2272
+    assert result["result"]["observations"] == [1136]
+    assert result["group_start"] == result["plan"]["group_start"] == 864
+    assert result["group_stop_exclusive"] == result["plan"]["group_stop_exclusive"] == 2000
+    assert result["missing_groups"] == 0 and result["missing_group_ids"] == []
+    records = [json.loads(line) for line in (tmp_path / "main.jsonl").read_text().splitlines()]
+    assert [record["group_id"] for record in records] == list(range(864, 2000))
+    assert json.loads((tmp_path / "design.json").read_text())["plan"] == result["plan"]
+
+
+def test_incomplete_continuation_uses_absolute_missing_and_partial_ids(tmp_path):
+    clock = Clock()
+    runner = Runner(clock, partial=True)
+    result = evaluate_with_runner(runner, tmp_path, identity={}, configurations={},
+        group_start=864, main_groups=4, max_seconds=100, clock=clock)
+    assert result["status"] == "INCOMPLETE_TIME_LIMIT"
+    assert result["missing_groups"] == 1 and result["missing_group_ids"] == [867]
+    assert result["partial_groups"][0]["group_id"] == 867
+    assert result["completed_groups"] == 3 and result["result"]["observations"] == [3]
+    assert result["inference_label"] == "DESCRIPTIVE_INCOMPLETE"
+
+
+@pytest.mark.parametrize("group_start", [-1, True, 864.0, "864", None])
+def test_invalid_continuation_offset_rejected_before_checkpoint_or_workers(tmp_path, monkeypatch, group_start):
+    import hunl_escher.parallel_search_evaluate as evaluation
+    def forbidden(*args, **kwargs):
+        pytest.fail("Invalid continuation offset must not create worker processes")
+    monkeypatch.setattr(evaluation, "HeadToHeadRunner", forbidden)
+    output = tmp_path / "results"
+    with pytest.raises(ValueError, match="group_start"):
+        evaluation.run_evaluation(tmp_path / "absent.pkl", output, group_start=group_start)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("pilot_groups", [1, 64, -1, False, 0.0])
@@ -345,6 +407,25 @@ def test_spawn_workers_play_main_pairs_then_stopped():
         assert not main["error"]
     finally:
         runner.close()
+    assert all(not process.is_alive() for process in runner.processes.values())
+
+
+def test_spawn_workers_schedule_only_absolute_continuation_ids():
+    runner = HeadToHeadRunner("toy", {}, 2, 20261216, worker_target=spawn_toy_worker)
+    try:
+        main = runner.collect("main", 4, time.monotonic() + 15, group_start=864)
+        assert [result["group_id"] for result in main["rows"]] == [864, 865, 866, 867]
+        assert not main["error"] and not main["partial"]
+    finally:
+        runner.close()
+    assert all(not process.is_alive() for process in runner.processes.values())
+
+
+def test_watchdog_preserves_absolute_id_of_interrupted_continuation_pair():
+    runner = HeadToHeadRunner("stuck", {}, 1, 20261216, worker_target=spawn_toy_worker)
+    main = runner.collect("main", 4, time.monotonic() + 15, group_start=864)
+    assert runner.closed and "DecisionHardLimit" in main["error"]
+    assert not main["rows"] and main["partial"][0]["group_id"] == 864
     assert all(not process.is_alive() for process in runner.processes.values())
 
 
