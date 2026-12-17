@@ -82,6 +82,14 @@ solver over 1,000 hands on one `c4-standard-24`, with two 12-thread matches,
 qualify the candidate's complete-sweep admission before any scored hands.
 Preflop, flop and current-river play are unchanged; there is no pilot or training.
 
+The [P368 opponent-range robustness experiment](docs/p368_robust_range_slumbot.md)
+compares the existing compiled search with opponent-only likelihood tempering
+and smoothing against Slumbot. It randomizes 4,000 private hands between the two
+agents in balanced blocks, using two 12-thread sessions on one `c4-standard-24`.
+Both agents retain 60-second decisions, exact own-action commitments and the
+same solver. The inclusive task cap is 16 hours; there is no pilot or training.
+Offline source, numerical and range checks must pass before live play.
+
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.
 A versioned Python adapter supplies exact chip amounts, public history and
