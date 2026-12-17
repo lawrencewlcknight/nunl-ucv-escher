@@ -388,6 +388,10 @@ class AdvancedSearchPolicy:
             raise ValueError('Only the acting player may search')
         return self.action_probabilities_from_view(view)
 
+    def _search_enabled_for_street(self, street):
+        """Dispatch hook; all agents retain the same deadline/commit boundary."""
+        return street >= 2 or self.config.early_search_enabled
+
     def action_probabilities_from_view(self, view, *, decision_deadline=None):
         """Choose and commit one policy within a cooperative search budget.
 
@@ -416,7 +420,7 @@ class AdvancedSearchPolicy:
         self.oracle.deadline = deadline
         rows, applied = None, False
         try:
-            if view.street < 2 and not self.config.early_search_enabled:
+            if not self._search_enabled_for_street(view.street):
                 # A frozen blueprint snapshot is sufficient here. Reconstruct
                 # the complete historical ranges only when late search needs
                 # them, avoiding all-hand inference on blueprint-only streets.
@@ -453,7 +457,7 @@ class AdvancedSearchPolicy:
             self.beliefs.commit_rows(view, None, result)
             self._stats['stop_finalization_time_limit'] += 1
         self.last_rows, self.last_history = rows, view.public_history
-        planned_blueprint = view.street < 2 and not self.config.early_search_enabled
+        planned_blueprint = not self._search_enabled_for_street(view.street)
         if not planned_blueprint:
             self._stats['searched_decisions' if applied else 'fallback_decisions'] += 1
         self._stats[f'street_{view.street}_searched'] += int(applied)

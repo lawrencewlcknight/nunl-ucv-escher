@@ -67,6 +67,13 @@ strategy for public-belief updates. Independent validation gates precede a
 direct comparison against corrected advanced search at the same 30-second
 decision allowance. P368 remains frozen throughout the standalone Batch job.
 
+The [P368 flop-rollout search experiment](docs/p368_flop_search.md) adds sampled
+bilateral flop search to the tested compiled turn/river agent. A fixed 1,000-hand
+duplicate-deal comparison runs on one `c4-standard-24`, with two matches and
+12 solver threads each, 60-second decisions and an 18-hour total cap. Native,
+rollout-quality and resource checks must pass before scoring. It has no pilot,
+retraining or external opponent calls; preparing its bundle does not launch it.
+
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.
 A versioned Python adapter supplies exact chip amounts, public history and
