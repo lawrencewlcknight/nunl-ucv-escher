@@ -215,6 +215,12 @@ class RangeSearch:
         rows[~mask] = 0
         return rows
 
+    def _legal_search_actions(self, view, raises):
+        """Restricted training menu; diagnostic subclasses may override it."""
+        return tuple(a for a, legal in enumerate(view.legal_mask)
+                     if legal and view.action_menu[a] in RESTRICTED_ACTIONS
+                     and (raises < self.max_raises or view.native_actions[a] in (0, 1)))
+
     def _build(self, state, raises, folder=None):
         self._check()
         if self.node_count >= self.max_nodes:
@@ -231,9 +237,7 @@ class RangeSearch:
                 raise RangeSearchLimit("Only the single turn-to-river chance event is supported")
             return _Node("chance", state, board)
         view = state.decision_view()
-        actions = tuple(a for a, legal in enumerate(view.legal_mask)
-                        if legal and view.action_menu[a] in RESTRICTED_ACTIONS
-                        and (raises < self.max_raises or view.native_actions[a] in (0, 1)))
+        actions = self._legal_search_actions(view, raises)
         if not actions:
             raise RangeSearchLimit("A betting node has no legal restricted actions")
         context = public_context(view)

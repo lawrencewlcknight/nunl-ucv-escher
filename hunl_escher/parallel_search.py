@@ -158,6 +158,20 @@ class ParallelSearchPolicy(SlumbotSearchPolicy):
     def _record_range_diagnostics(self, view, diagnostics):
         """Optional per-decision diagnostics; default control is unchanged."""
 
+    def _advance_range_search(self, solver, view, blueprint, deadline):
+        return solver.advance(self.config.late_iterations, deadline=deadline)
+
+    def _river_admission_certificate(self, solver, deadline):
+        return solver.river_certificate(deadline=deadline)
+
+    def _mixed_root_rows(self, solver, blueprint, iterations):
+        learned, actions = solver.root_policy(), solver.actions
+        weight = self.config.late_max_mixture * iterations / (iterations + self.config.late_prior_iterations)
+        rows = {index: normalise({a: (1 - weight) * p + weight *
+                    (float(learned[index, actions.index(a)]) if a in actions else 0.)
+                    for a, p in prior.items()}) for index, prior in blueprint.items()}
+        return rows, weight
+
     def _late(self, view, public, reach, blueprint, deadline):
         config = self.config
         if self._decision_started is not None:
@@ -178,7 +192,7 @@ class ParallelSearchPolicy(SlumbotSearchPolicy):
             remaining = max(0., deadline - time.monotonic())
             certificate_reserve = min(1., remaining * .1) if view.street == 3 else 0.
             solve_started = time.monotonic()
-            stats = solver.advance(config.late_iterations,
+            stats = self._advance_range_search(solver, view, blueprint,
                 deadline=deadline - certificate_reserve - finish_reserve)
             self._stats['parallel_solve_seconds'] += time.monotonic() - solve_started
             self._stats['late_completed_iterations'] += stats['iterations']
@@ -199,7 +213,7 @@ class ParallelSearchPolicy(SlumbotSearchPolicy):
                 return blueprint, False
             if view.street == 3:
                 certificate_started = time.monotonic()
-                certificate = solver.river_certificate(deadline=deadline - finish_reserve)
+                certificate = self._river_admission_certificate(solver, deadline=deadline - finish_reserve)
                 self._stats['parallel_certificate_seconds'] += time.monotonic() - certificate_started
                 if certificate is None:
                     self._stats['river_rejected_certificate_timeout'] += 1
@@ -210,13 +224,8 @@ class ParallelSearchPolicy(SlumbotSearchPolicy):
                 if certificate['search_nash_conv_bb'] > certificate['blueprint_nash_conv_bb'] + config.river_certificate_tolerance_bb:
                     self._stats['river_rejected_nash_conv'] += 1
                     return blueprint, False
-            learned, actions = solver.root_policy(), solver.actions
-            # A frozen-profile batch is ONE update, regardless of its number
-            # of public cards. It must not artificially weaken the prior.
-            weight = config.late_max_mixture * stats['iterations'] / (stats['iterations'] + config.late_prior_iterations)
-            rows = {index: normalise({a: (1 - weight) * p + weight *
-                         (float(learned[index, actions.index(a)]) if a in actions else 0.)
-                         for a, p in prior.items()}) for index, prior in blueprint.items()}
+            # Count completed update rounds, never public-card evaluations.
+            rows, weight = self._mixed_root_rows(solver, blueprint, stats['iterations'])
             self._stats['late_mixture_sum'] += weight
             self._stats['late_board_samples'] += stats.get('turn_distinct_boards', 0)
             self._stats['late_all_hand_root_updates'] += stats['iterations'] * len(blueprint)

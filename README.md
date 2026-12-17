@@ -90,6 +90,14 @@ Both agents retain 60-second decisions, exact own-action commitments and the
 same solver. The inclusive task cap is 16 hours; there is no pilot or training.
 Offline source, numerical and range checks must pass before live play.
 
+The [P368 adaptive-river experiment](docs/p368_adaptive_river.md) checks whether
+settled river decisions can finish early while retaining full turn budgets.
+It compares 1,000 hands in duplicate pairs on one `c4-standard-24`, with two
+12-thread matches, 60-second decisions and a 12-hour inclusive cap. Stopping
+requires both an all-hand policy-stability check and a certificate of the actual
+blueprint-mixed root strategy. Fixed-position correctness checks precede scoring;
+there is no pilot, training or automatic submission.
+
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.
 A versioned Python adapter supplies exact chip amounts, public history and
