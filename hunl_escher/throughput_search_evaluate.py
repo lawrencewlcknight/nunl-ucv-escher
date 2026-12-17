@@ -140,18 +140,18 @@ def _process_peak_bytes():
 
 def duplicate_group(game, blueprint, configurations, *, seed, phase, group_id,
                     deadline=math.inf, factory=search_factory, clock=time.monotonic,
-                    progress=None, guard=decision_guard):
+                    progress=None, guard=decision_guard, arms=ARMS):
     """Policies receive private DecisionViews, never the underlying dealt state."""
     if phase != "main" or seed < 0 or group_id < 0:
         raise ValueError("Invalid evaluation stream identity")
     streams = np.random.SeedSequence([seed, int(phase == "main"), group_id]).spawn(7)
     deck = np.random.default_rng(streams[0]).permutation(52)[:9]
     order = (0, 1) if group_id % 2 == 0 else (1, 0)
-    row = dict(group_id=group_id, phase=phase, complete=False, legs_bb=[], throughput_seats=[],
-        execution_order=list(order), diagnostics={arm: {} for arm in ARMS},
-        decision_seconds={arm: [] for arm in ARMS}, decision_streets={arm: [] for arm in ARMS},
-        decision_solver_diagnostics={arm: [] for arm in ARMS},
-        decision_cpu_seconds={arm: [] for arm in ARMS}, worker_peak_rss_bytes=_process_peak_bytes())
+    row = dict(group_id=group_id, phase=phase, complete=False, legs_bb=[], **{arms[0] + "_seats": []},
+        execution_order=list(order), diagnostics={arm: {} for arm in arms},
+        decision_seconds={arm: [] for arm in arms}, decision_streets={arm: [] for arm in arms},
+        decision_solver_diagnostics={arm: [] for arm in arms},
+        decision_cpu_seconds={arm: [] for arm in arms}, worker_peak_rss_bytes=_process_peak_bytes())
     for seat in order:
         if clock() >= deadline:
             return row
@@ -165,7 +165,7 @@ def duplicate_group(game, blueprint, configurations, *, seed, phase, group_id,
             if progress:
                 progress(deepcopy(row))
         try:
-            for arm_index, arm in enumerate(ARMS):
+            for arm_index, arm in enumerate(arms):
                 policy_seed = int(streams[1 + 2 * arm_index + seat].generate_state(1, dtype=np.uint64)[0])
                 policies[arm] = factory(arm, game, blueprint, configurations[arm], policy_seed)
                 policies[arm].reset_hand()
@@ -185,7 +185,7 @@ def duplicate_group(game, blueprint, configurations, *, seed, phase, group_id,
                     dealt += 1
                     continue
                 actor = state.current_player()
-                arm = "throughput" if actor == seat else "parallel"
+                arm = arms[0] if actor == seat else arms[1]
                 started = clock()
                 cpu_started = time.process_time()
                 diagnostics_before = deepcopy(policies[arm].diagnostics())
@@ -224,7 +224,7 @@ def duplicate_group(game, blueprint, configurations, *, seed, phase, group_id,
             if len(returns) != 2 or not np.isfinite(returns).all() or abs(sum(returns)) > 1e-8:
                 raise RuntimeError("Invalid or non-zero-sum settlement")
             row["legs_bb"].append(float(returns[seat]) / 100)
-            row["throughput_seats"].append(seat)
+            row[arms[0] + "_seats"].append(seat)
         except Exception as exc:
             row.update(error=f"{type(exc).__name__}: {exc}",
                        partial_leg=dict(candidate_seat=seat, dealt_cards=dealt))
@@ -254,12 +254,12 @@ def timing(values):
         at_or_over_75_seconds=int((values >= 75).sum()))
 
 
-def _diagnostics(rows):
-    counts = {arm: {} for arm in ARMS}
-    per_street_counts = {arm: {str(street): {} for street in range(4)} for arm in ARMS}
-    aligned = {arm: [] for arm in ARMS}
+def _diagnostics(rows, *, arms=ARMS, diagnostic_prefixes=None):
+    counts = {arm: {} for arm in arms}
+    per_street_counts = {arm: {str(street): {} for street in range(4)} for arm in arms}
+    aligned = {arm: [] for arm in arms}
     for row in rows:
-        for arm in ARMS:
+        for arm in arms:
             _merge_diagnostics(counts[arm], row.get("diagnostics", {}).get(arm, {}))
             wall = row.get("decision_seconds", {}).get(arm, [])
             streets = row.get("decision_streets", {}).get(arm, [])
@@ -284,10 +284,11 @@ def _diagnostics(rows):
             mean_effective_cores_cpu_over_wall=cpu / wall if wall > 0 else None)
 
     def throughput(arm, diagnostics):
-        seconds = diagnostics.get(arm + "_solve_seconds", 0.)
+        prefix = (diagnostic_prefixes or {}).get(arm, arm)
+        seconds = diagnostics.get(prefix + "_solve_seconds", 0.)
         iterations = diagnostics.get("late_completed_iterations", 0)
-        samples = diagnostics.get(arm + "_public_samples", 0)
-        cards = diagnostics.get(arm + "_public_card_evaluations", 0)
+        samples = diagnostics.get(prefix + "_public_samples", 0)
+        cards = diagnostics.get(prefix + "_public_card_evaluations", 0)
         return dict(completed_iterations=iterations, solver_wall_seconds=seconds,
             iterations_per_solver_second=iterations / seconds if seconds > 0 else None,
             public_samples=samples, public_card_evaluations=cards,
@@ -296,24 +297,24 @@ def _diagnostics(rows):
 
     return dict(search_diagnostics=counts,
         decision_cpu_seconds={arm: sum(v for r in rows for v in r.get("decision_cpu_seconds", {}).get(arm, []))
-                              for arm in ARMS},
-        decision_resource_usage={arm: usage(aligned[arm]) for arm in ARMS},
+                              for arm in arms},
+        decision_resource_usage={arm: usage(aligned[arm]) for arm in arms},
         decision_resource_usage_by_street={arm: {str(street): usage([
             record for record in aligned[arm] if record[2] == street])
-            for street in range(4)} for arm in ARMS},
+            for street in range(4)} for arm in arms},
         cpu_measurement_scope="process CPU includes native solver threads; aligned decision CPU/wall is a mean, never peak utilization",
         worker_cpu_affinity={str(row["worker_id"]): row["worker_cpu_affinity"] for row in rows
                              if "worker_id" in row and "worker_cpu_affinity" in row},
-        solver_throughput={arm: throughput(arm, counts[arm]) for arm in ARMS},
+        solver_throughput={arm: throughput(arm, counts[arm]) for arm in arms},
         solver_throughput_by_street={arm: {str(street): throughput(arm, per_street_counts[arm][str(street)])
-            for street in range(4)} for arm in ARMS},
+            for street in range(4)} for arm in arms},
         peak_worker_rss_bytes=max((r.get("worker_peak_rss_bytes", 0) for r in rows), default=0),
         memory_scope="maximum process high-water RSS, including blueprint and allocator; backend gauges retain maxima",
         decision_timing={arm: timing([v for r in rows for v in r.get("decision_seconds", {}).get(arm, [])])
-                         for arm in ARMS},
+                         for arm in arms},
         decision_timing_by_street={arm: {str(street): timing([v for r in rows for v, s in zip(
             r.get("decision_seconds", {}).get(arm, []), r.get("decision_streets", {}).get(arm, [])) if s == street])
-            for street in range(4)} for arm in ARMS})
+            for street in range(4)} for arm in arms})
 
 
 def summarize(rows, *, complete, alpha=.05):

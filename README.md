@@ -74,6 +74,14 @@ duplicate-deal comparison runs on one `c4-standard-24`, with two matches and
 rollout-quality and resource checks must pass before scoring. It has no pilot,
 retraining or external opponent calls; preparing its bundle does not launch it.
 
+The [P368 coordinated-river-sweep experiment](docs/p368_river_sweep.md) evaluates
+all 48 public river cards against a fixed turn strategy before each atomic
+learning update. It compares this agent with the existing sampled compiled
+solver over 1,000 hands on one `c4-standard-24`, with two 12-thread matches,
+60-second decisions and a 12-hour total cap. A real-P368 engineering gate must
+qualify the candidate's complete-sweep admission before any scored hands.
+Preflop, flop and current-river play are unchanged; there is no pilot or training.
+
 The game uses OpenSpiel 1.6.3's full no-limit engine: two players, a full 52-card
 deck, preflop/flop/turn/river, 50/100 blinds, and 20,000-chip stacks reset every hand.
 A versioned Python adapter supplies exact chip amounts, public history and

@@ -106,7 +106,8 @@ def _position_worker(checkpoint, configurations, specs, cpus, worker_id, phase,
         messages.put((worker_id, "error", f"{type(exc).__name__}: {exc}"))
 
 
-def _measure(checkpoint, configurations, *, threads, workers, phase, cpus, deadline):
+def _measure(checkpoint, configurations, *, threads, workers, phase, cpus, deadline,
+             specs=POSITIONS, worker_target=_position_worker, seed=PREFLIGHT_SEED):
     """Bounded spawned processes; a worker crash/timeout never triggers a retry."""
     context = mp.get_context("spawn")
     messages = context.Queue()
@@ -115,7 +116,7 @@ def _measure(checkpoint, configurations, *, threads, workers, phase, cpus, deadl
     error = None
     cfg = deepcopy(configurations)
     for value in cfg.values():
-        value.update(solver_threads=threads, seed=PREFLIGHT_SEED)
+        value.update(solver_threads=threads, seed=seed)
     names = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
     previous = {name: os.environ.get(name) for name in names}
     try:
@@ -125,8 +126,8 @@ def _measure(checkpoint, configurations, *, threads, workers, phase, cpus, deadl
             allocation = cpus[threads * worker:threads * (worker + 1)]
             if len(allocation) != threads:
                 raise ValueError("Preflight workers would oversubscribe the CPU allocation")
-            process = context.Process(target=_position_worker, args=(str(checkpoint), cfg,
-                POSITIONS, allocation, worker, phase, barrier, messages, deadline))
+            process = context.Process(target=worker_target, args=(str(checkpoint), cfg,
+                specs, allocation, worker, phase, barrier, messages, deadline))
             process.start()
             processes.append(process)
         while len(done) < workers:

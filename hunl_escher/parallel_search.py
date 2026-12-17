@@ -150,8 +150,15 @@ class ParallelSearchPolicy(SlumbotSearchPolicy):
             else:
                 self._stats['parallel_preprocessing_seconds'] += time.monotonic() - self._decision_started
 
-    def _late(self, view, public, reach, blueprint, deadline):
+    def _make_range_search(self, street, *args, **kwargs):
+        """Select a backend without duplicating the admission/commit boundary."""
         from .parallel_range_search import ParallelRangeSearch
+        return ParallelRangeSearch(*args, **kwargs)
+
+    def _record_range_diagnostics(self, view, diagnostics):
+        """Optional per-decision diagnostics; default control is unchanged."""
+
+    def _late(self, view, public, reach, blueprint, deadline):
         config = self.config
         if self._decision_started is not None:
             self._stats['parallel_preprocessing_seconds'] += time.monotonic() - self._decision_started
@@ -160,8 +167,8 @@ class ParallelSearchPolicy(SlumbotSearchPolicy):
             # Reserve finalisation before construction too. Expensive setup is
             # part of the same allowance, not a fresh solver-only clock.
             finish_reserve = finalization_reserve(max(0., deadline - prepared))
-            solver = ParallelRangeSearch(
-                self.game, public, reach, self.oracle,
+            solver = self._make_range_search(
+                view.street, self.game, public, reach, self.oracle,
                 seed=self.rng.getrandbits(64), max_raises=config.late_max_raises,
                 max_nodes=config.late_max_nodes, average_delay=config.late_average_delay,
                 deadline=deadline - finish_reserve, future_initialization='uniform',
@@ -223,14 +230,15 @@ class ParallelSearchPolicy(SlumbotSearchPolicy):
             if solver is not None:
                 try:
                     diagnostics = solver.diagnostics() if hasattr(solver, 'diagnostics') else {}
+                    self._record_range_diagnostics(view, diagnostics)
                     for key, value in diagnostics.items():
                         # Configuration is already recorded verbatim. Adding
                         # per-solve means/minima or configured thread counts
                         # across hands would manufacture misleading metrics.
-                        if key in ('threads_per_decision', 'batch_size', 'average_delay',
+                        if key in ('threads_per_decision', 'batch_size', 'chunk_size', 'average_delay',
                                    'chance_importance', 'root_private_hands',
                                    'turn_board_min_sweeps', 'turn_board_mean_sweeps',
-                                   'turn_board_median_sweeps'):
+                                   'turn_board_median_sweeps', 'turn_board_max_sweeps'):
                             continue
                         if isinstance(value, (int, float)) and not isinstance(value, bool):
                             name = 'parallel_backend_' + key
