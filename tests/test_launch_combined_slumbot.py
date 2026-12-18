@@ -26,9 +26,9 @@ def test_offline_bundle_pins_tested_solver_and_resources(tmp_path, monkeypatch, 
     root = tmp_path / "bundle"
     plan = launcher.build_bundle(root)
     assert launcher.validate_prepared(root) == plan
-    assert plan["job_name"] == "hunl-p368-combined-slumbot-20261218"
+    assert plan["job_name"] == "hunl-p368-combined-slumbot-20261218-r2"
     assert plan["project"] == "praxis-citron-391817" and plan["region"] == "us-central1"
-    assert plan["runtime_revision"] == 1 and plan["experiment"].endswith("_v1")
+    assert plan["runtime_revision"] == 2 and plan["experiment"].endswith("_v2")
     assert plan["machine"] == "c4-standard-48" and plan["machine_vcpus"] == 48
     assert plan["cpu_milli"] == 48000 and plan["memory_mib"] == 180000
     assert plan["cpu_affinity_mode"] == "disjoint_12_vcpu_per_worker" and plan["total_native_threads"] == 48
@@ -40,6 +40,8 @@ def test_offline_bundle_pins_tested_solver_and_resources(tmp_path, monkeypatch, 
     assert plan["search_configuration"]["late_iterations"] == 1048576
     assert plan["search_configuration"] == launcher.config.search_configuration()
     assert plan["native_verification_required"]
+    assert plan["throughput_gate_enabled"] is False
+    assert plan["reference_rate_comparison"] == "diagnostic_only"
     assert plan["tested_source_verification"]["status"] == "VERIFIED"
     assert plan["decision_soft_limit_seconds"] == 60 and plan["decision_watchdog_seconds"] == 75
     assert plan["benchmark_max_seconds"] == 64800 and plan["task_max_seconds"] == 75600
@@ -94,7 +96,8 @@ def test_preparation_without_site_packages_and_valid_shell(tmp_path):
     ("expected_policy_sha256", "0" * 64), ("project", "other-project"),
     ("policy_class", "ThroughputSearchPolicy"), ("hand_assignment", "static"),
     ("machine", "c4-standard-24"), ("machine_vcpus", 24), ("cpu_milli", 24000),
-    ("memory_mib", 168000), ("runtime_revision", 2), ("cpu_affinity_mode", "dedicated_16_vcpu_slices"),
+    ("memory_mib", 168000), ("runtime_revision", 3), ("cpu_affinity_mode", "dedicated_16_vcpu_slices"),
+    ("throughput_gate_enabled", True), ("reference_rate_comparison", "admission_gate"),
 ])
 def test_modified_fixed_contract_fails_before_cloud(tmp_path, monkeypatch, launcher, field, value):
     root = tmp_path / "bundle"

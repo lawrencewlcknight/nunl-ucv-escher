@@ -33,6 +33,8 @@ def test_config_matches_actually_selected_reference_twelve_thread_agent():
     assert design['pilot_hands'] == 0
     assert design['total_hand_cap'] == 4000
     assert not design['hardware_equivalence_verified']
+    assert design['throughput_gate_enabled'] is False
+    assert design['reference_rate_comparison'] == 'diagnostic_only'
     assert config.verify_tested_sources()['status'] == 'VERIFIED'
 
 

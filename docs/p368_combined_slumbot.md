@@ -18,10 +18,13 @@ ceiling, minimum 64 turn iterations and 60-second decision allowance are retaine
   qualified 12-thread team instead of oversubscribing the machine.
 - An atomic global queue assigns all 4,000 fresh hands as workers become available.
   There are no static per-worker quotas, replacement hands or pilot hands.
-- Offline concurrent qualification checks numerical agreement, cancellation,
-  affinity and useful solver throughput before any Slumbot session is opened.
-  A failed qualification stops the job. This checks resource use without claiming
-  that all 48 CPUs will remain busy during early-street policy calls or HTTP waits.
+- Offline concurrent qualification gates numerical agreement, valid complete
+  sweeps, immutable strategy commitments, cancellation/deadlines and affinity
+  before any Slumbot session is opened. Those correctness checks still stop the
+  job on failure. Useful solver throughput and historical rate comparisons are
+  measured and reported only; they never determine admission. This records
+  resource use without claiming that all 48 CPUs will remain busy during
+  early-street policy calls or HTTP waits.
 - Expected play time **9–11 hours**, approximately **10–12 hours including setup
   and finalisation**, excluding Google Batch queue/provisioning delays. This is a
   planning estimate, not a guarantee or a shortened search budget. The historical
@@ -40,16 +43,23 @@ or leaderboard entry is created.
 
 ## Prepare and launch
 
+Revision 2 removes the historical-throughput admission threshold at the user's
+request. The original `hunl-p368-combined-slumbot-20261218` attempt passed its
+functional checks but stopped before playing any live hands because measured
+rates were 85–89% of the historical reference, below the former 90% threshold.
+The `-r2` run retains those measurements and all correctness checks. The policy,
+solver, compute allocation, decision limits and sample size are unchanged.
+
 From the HUNL repository:
 
 ```bash
 cd /Users/lawrenceknight/Documents/deep_cfr_v3/hunl-ucv-escher
 python3 tools/launch_combined_slumbot.py \
-  --run-name hunl-p368-combined-slumbot-20261218 \
-  --output outputs/cloud-hunl-p368-combined-slumbot-20261218
+  --run-name hunl-p368-combined-slumbot-20261218-r2 \
+  --output outputs/cloud-hunl-p368-combined-slumbot-20261218-r2
 
 python3 tools/launch_combined_slumbot.py \
-  --submit-prepared outputs/cloud-hunl-p368-combined-slumbot-20261218
+  --submit-prepared outputs/cloud-hunl-p368-combined-slumbot-20261218-r2
 ```
 
 The first command is offline and creates an immutable source archive, plan and

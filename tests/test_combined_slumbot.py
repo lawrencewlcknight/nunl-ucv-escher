@@ -737,7 +737,7 @@ def test_bounded_native_success_waits_for_clean_worker_exit(monkeypatch):
 def test_failed_resource_preflight_is_published_before_rejection(policy, tmp_path, monkeypatch):
     from hunl_escher import combined_slumbot as combined
     evidence = dict(status='FAIL', admission_gate_passed=False,
-                    workers_stopped=True, failures=['throughput below fixed threshold'])
+                    workers_stopped=True, failures=['incomplete full-river sweep'])
     monkeypatch.setattr(combined, 'run_preflight', lambda *a, **k: evidence)
     wire = Sessions()
     output = tmp_path / 'resource-failure-evidence'

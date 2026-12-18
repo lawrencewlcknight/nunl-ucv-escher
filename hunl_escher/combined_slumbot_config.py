@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .combined_search_cloud import policy_configurations
 
-EXPERIMENT = "hunl_p368_combined_search_slumbot_4000_v1"
+EXPERIMENT = "hunl_p368_combined_search_slumbot_4000_v2"
 REFERENCE_RUN = "hunl-p368-combined-search-20261218"
 TESTED_SOURCE_ARCHIVE_SHA256 = "25ea0c98602ac0cfe4a615a9c353c143d398602bdc05459512604b57c290adc6"
 REFERENCE_PREFLIGHT_SHA256 = "8b930f38256a27137b975671ffab9091fabc2b568cce04244a47479b85d4855c"
@@ -18,7 +18,7 @@ REFERENCE_POSITION_RATES = {
     "turn_paired": 7.3120059286083565,
     "river": 1933.5362554625308,
 }
-MINIMUM_RATE_RETENTION = .90
+THROUGHPUT_GATE_ENABLED = False
 WORKERS = 4
 SOLVER_THREADS = 12
 MACHINE_TYPE = "c4-standard-48"
@@ -104,9 +104,10 @@ def experiment_design():
         cpu_affinity_mode=CPU_AFFINITY_MODE, total_native_threads=WORKERS * SOLVER_THREADS,
         cpu_allocation_note="Four disjoint topology-aware 12-vCPU sets preserve the qualified reference allocation per decision; available SMT siblings stay together",
         hardware_equivalence_verified=False,
-        compute_comparability_note="Identical solver sources and per-decision settings; require four-way fixed-position throughput at least 90% of the measured reference rates before live play",
+        compute_comparability_note="Identical solver sources and per-decision settings; four-way fixed-position throughput is measured and compared with the historical reference for reporting only, not admission",
         reference_position_update_rates=dict(REFERENCE_POSITION_RATES),
-        minimum_reference_rate_retention=MINIMUM_RATE_RETENTION,
+        throughput_gate_enabled=THROUGHPUT_GATE_ENABLED,
+        reference_rate_comparison="diagnostic_only",
         resource_utilization_note="Dedicated CPU capacity is not a guarantee of 100% utilization. Record useful complete sweeps, process CPU/wall, worker activity and throughput; do not silently oversubscribe or change the solver",
         worker_seeds=[ACTION_SEED + i for i in range(WORKERS)],
         worker_seed_scope="Distinct action-sampling streams; reference search seed remains 20261222",

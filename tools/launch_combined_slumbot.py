@@ -16,7 +16,7 @@ from batch_runtime import bootstrap, job_spec
 from hunl_escher import combined_slumbot_cloud as cloud
 from hunl_escher import combined_slumbot_config as config
 
-DEFAULT_RUN_NAME = "hunl-p368-combined-slumbot-20261218"
+DEFAULT_RUN_NAME = "hunl-p368-combined-slumbot-20261218-r2"
 DEFAULT_OUTPUT = Path("outputs") / ("cloud-" + DEFAULT_RUN_NAME)
 SOURCE_OBJECTS = original.SOURCE_OBJECTS
 DESTINATION_FIELDS = ("project", "region", "service_account", "job_name", "uri", "source_sha256")
@@ -31,7 +31,7 @@ def fixed_contract():
     fields = original.fixed_contract()
     fields.pop("evaluation_design")
     fields.pop("configurations")
-    fields.update(experiment=cloud.EXPERIMENT, runtime_revision=1,
+    fields.update(experiment=cloud.EXPERIMENT, runtime_revision=2,
         project=original.DEFAULT_PROJECT, region=original.DEFAULT_REGION,
         service_account=original.DEFAULT_SERVICE_ACCOUNT,
         machine=config.MACHINE_TYPE, machine_vcpus=config.MACHINE_VCPUS,
@@ -51,11 +51,12 @@ def fixed_contract():
         decision_watchdog_seconds=config.DECISION_LIMIT_SECONDS,
         protected_output_uris=list(cloud.PROTECTED_OUTPUT_URIS),
         native_verification_required=True, private_slumbot_session=True,
+        throughput_gate_enabled=False, reference_rate_comparison="diagnostic_only",
         anonymous_session=True, global_max_http_in_flight=1,
         minimum_request_interval_seconds=.5, automatic_game_request_retries=0,
         runtime_estimate_hours=[10, 12], scored_play_estimate_hours=[9, 11],
         runtime_estimate_validated=False,
-        runtime_estimate_caveat="Unvalidated planning estimate; four non-overlapping 12-vCPU solver teams preserve reference throughput subject to offline qualification. Actual utilisation and hand duration depend on positions and Slumbot responses.",
+        runtime_estimate_caveat="Unvalidated planning estimate; four non-overlapping 12-vCPU solver teams retain the reference solver allocation. Historical throughput comparisons are reported, never admission criteria. Actual utilisation and hand duration depend on positions and Slumbot responses.",
         provisioning_and_queue_time_additional=True,
         automatic_launch=False, automatic_extension=False, automatic_monitor=False,
         task_budget_includes="bootstrap, dependencies, policy download, compilation, verification, Slumbot play and publication",
@@ -147,7 +148,7 @@ def build_bundle(output=DEFAULT_OUTPUT, *, run_name=DEFAULT_RUN_NAME):
     plan = dict(fixed_contract(), job_name=run_name,
         uri=original.DEFAULT_BUCKET + "/" + run_name, source_sha256="0" * 64,
         interpretation="Private fixed-sample benchmark of frozen P368 with the exact CombinedSearchPolicy/CombinedRangeSearch of hunl-p368-combined-search-20261218 against Slumbot: 4000 fresh main hands, no pilot, no retries, four anonymous sessions. The 1048576-round ceiling, throughput optimisation, coordinated 48-card river sweep, full-range turn/river solving and 60-second deadline are retained. An incomplete sample is descriptive; historical comparisons are unpaired and opponent-version-unverified.",
-        runtime_rationale="Four simultaneous hands each use a disjoint 12-vCPU team on one c4-standard-48, matching the 12-thread layout qualified in the reference run. A shared atomic hand queue avoids static quota tails; Torch/BLAS remain single-threaded and globally paced HTTP requests preserve private sessions. Concurrent offline preflight checks correctness, deadline cancellation and useful per-decision throughput before live play. Estimated scored play 9–11h, approximately 10–12h including setup and finalization, excluding queue time. Actual measured core use is reported; full sustained CPU utilisation is not assumed. Setup cap 3h; scored play cap 18h; inclusive task cap 21h, retaining 900 seconds for publication.",
+        runtime_rationale="Four simultaneous hands each use a disjoint 12-vCPU team on one c4-standard-48, matching the 12-thread layout qualified in the reference run. A shared atomic hand queue avoids static quota tails; Torch/BLAS remain single-threaded and globally paced HTTP requests preserve private sessions. Concurrent offline preflight gates correctness, deadlines, affinity and complete supported sweeps. Useful update rates and historical comparisons are diagnostics only: the user approved removal of the historical throughput gate after the original attempt stopped with zero live hands. Estimated scored play 9–11h, approximately 10–12h including setup and finalization, excluding queue time. Actual measured core use is reported; full sustained CPU utilisation is not assumed. Setup cap 3h; scored play cap 18h; inclusive task cap 21h, retaining 900 seconds for publication.",
         cleanup="Batch releases worker resources after its sole task. Private analytical results and token-free action audits persist in Cloud Storage. No training, automatic task retries, automatic launch, extension, chat monitor or public leaderboard registration.")
     validate_plan(plan)
     output = Path(output).resolve()

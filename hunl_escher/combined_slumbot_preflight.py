@@ -1,4 +1,4 @@
-"""Four-way engineering qualification of the unchanged twelve-thread agent."""
+"""Check four-way search correctness and record throughput without a speed gate."""
 from __future__ import annotations
 
 import math
@@ -10,7 +10,7 @@ from .combined_affinity import allocate_cpu_sets, apply_cpu_set
 from .combined_search_evaluate import _initialize
 from .combined_search_preflight import POSITIONS, PREFLIGHT_SEED, _decision_record
 from .combined_slumbot_config import (WORKERS, SOLVER_THREADS, PREFLIGHT_MAX_SECONDS,
-    REFERENCE_POSITION_RATES, MINIMUM_RATE_RETENTION, REFERENCE_PREFLIGHT_SHA256,
+    REFERENCE_POSITION_RATES, THROUGHPUT_GATE_ENABLED, REFERENCE_PREFLIGHT_SHA256,
     search_configuration, verify_tested_sources)
 from .flop_search_preflight import _measure
 from .search_evaluate import _write_json
@@ -96,10 +96,10 @@ def assess_measurement(measurement, cpu_sets):
         comparisons[name] = dict(reference_updates_per_second=reference,
             measured_updates_per_second=measured, worker_rates=rates, retention=ratio,
             effective_cores=[r.get("cpu_seconds", 0) / max(r.get("wall_seconds", 0), 1e-9) for r in rows])
-        if not math.isfinite(ratio) or ratio < MINIMUM_RATE_RETENTION:
-            failures.append(name + ": less than 90% of reference useful update rate")
     return dict(status="FAIL" if failures else "PASS", admission_gate_passed=not failures,
-        failures=failures, resource_comparisons=comparisons)
+        failures=failures, resource_comparisons=comparisons,
+        throughput_gate_enabled=THROUGHPUT_GATE_ENABLED,
+        reference_rate_comparison="diagnostic_only")
 
 
 def run_preflight(checkpoint, output, *, max_seconds=PREFLIGHT_MAX_SECONDS):
@@ -114,10 +114,11 @@ def run_preflight(checkpoint, output, *, max_seconds=PREFLIGHT_MAX_SECONDS):
         raise FileExistsError("Qualification exists; no automatic retry")
     report = dict(status="FAIL", admission_gate_passed=False, workers_stopped=True,
         checkpoint_sha256=sha256_file(checkpoint), reference_preflight_sha256=REFERENCE_PREFLIGHT_SHA256,
-        minimum_rate_retention=MINIMUM_RATE_RETENTION, positions=list(POSITIONS),
+        throughput_gate_enabled=THROUGHPUT_GATE_ENABLED,
+        reference_rate_comparison="diagnostic_only", positions=list(POSITIONS),
         workers=WORKERS, threads=SOLVER_THREADS, max_seconds=max_seconds,
         score_dependent_gate=False, fixed_positions_are_not_pilot_hands=True,
-        interpretation="Four simultaneous decisions must retain reference useful work. CPU capacity is not a promise of continuous 100% utilization.")
+        interpretation="Four simultaneous decisions must pass correctness, support, commitment and deadline checks. Historical throughput comparisons are diagnostic only and do not gate live play. CPU capacity is not a promise of continuous 100% utilization.")
     try:
         report["source_verification"] = verify_tested_sources()
         cpu_sets = allocate_cpu_sets(WORKERS, SOLVER_THREADS)
