@@ -5,6 +5,24 @@ import pytest
 from hunl_escher import sweep_isolation_preflight as preflight
 
 
+# Exact float32 reference and played rows from the failed 20261218 cloud run.
+# The latter are normalized by the unchanged BlueprintOracle, not a new policy.
+CLOUD_BLUEPRINT_ROWS = (
+    ({1: 0.35134944319725037, 2: 0.40079841017723083, 4: 0.19382786750793457,
+      5: 0.05291225388646126, 6: 0.0011120003182440996},
+     {1: 0.3513494519503767, 2: 0.40079842016227335, 4: 0.19382787233674487,
+      5: 0.052912255204657865, 6: 0.0011120003459472296}),
+    ({1: 0.31330740451812744, 2: 0.329804003238678, 4: 0.16714084148406982,
+      5: 0.189127117395401, 6: 0.000620745646301657},
+     {1: 0.31330736933916836, 2: 0.32980396620743846, 4: 0.16714082271706737,
+      5: 0.1891270961597231, 6: 0.0006207455766027434}),
+    ({1: 0.6502546668052673, 2: 0.19566981494426727, 4: 0.09326171875,
+      5: 0.060499291867017746, 6: 0.0003145993105135858},
+     {1: 0.6502546071918328, 2: 0.1956697970058344, 4: 0.09326171020004004,
+      5: 0.06049928632062068, 6: 0.00031459928167204673}),
+)
+
+
 def measurements():
     data = []
     for phase, specs in (("production", preflight.POSITIONS), ("late_parity", preflight.LATE_POSITIONS)):
@@ -56,6 +74,62 @@ def test_clean_flop_fallback_can_qualify_if_another_fixed_case_deploys():
     row['diagnostics'].update(searched_decisions=0, flop_searched_decisions=0, flop_fallback_decisions=1)
     row['deployed_search_mixture'] = 0.
     assert preflight.assess_measurements(data)['status'] == 'PASS'
+
+
+def test_actual_cloud_softmax_roundoff_does_not_reject_unchanged_control():
+    data = measurements()
+    for row in data[0]['records']:
+        if row['street'] == 1 and row['arm'] == 'combined':
+            index = next(i for i, spec in enumerate(preflight.POSITIONS[:3]) if spec['name'] == row['position'])
+            raw, actual = CLOUD_BLUEPRINT_ROWS[index]
+            # Saved JSON reference keys and live integer action keys both work.
+            row['frozen_blueprint_probabilities'] = {str(action): value for action, value in raw.items()}
+            row['probabilities'] = actual.copy()
+    unchanged = deepcopy(data)
+    assert preflight.assess_measurements(data)['status'] == 'PASS'
+    assert data == unchanged  # Reassessment must not rewrite historical rows.
+    assert preflight.PREFLIGHT_REVISION == 3
+
+
+@pytest.mark.parametrize('defect', ['shifted', 'played_nan', 'played_negative', 'played_mass',
+    'played_missing', 'reference_nan', 'reference_negative', 'reference_empty', 'reference_missing',
+    'duplicate_key_alias'])
+def test_normalized_reference_comparison_keeps_existing_policy_checks(defect):
+    raw, actual = (dict(row) for row in CLOUD_BLUEPRINT_ROWS[1])
+    if defect == 'shifted': actual[1] += 2e-8; actual[2] -= 2e-8
+    elif defect == 'played_nan': actual[1] = float('nan')
+    elif defect == 'played_negative': actual[6] = -.001
+    elif defect == 'played_mass': actual = raw.copy()
+    elif defect == 'played_missing': actual.pop(6)
+    elif defect == 'reference_nan': raw[1] = float('nan')
+    elif defect == 'reference_negative': raw[6] = -.001
+    elif defect == 'reference_empty': raw = {}
+    elif defect == 'reference_missing': raw.pop(6)
+    elif defect == 'duplicate_key_alias': actual['1'] = actual[1]
+    data = measurements()
+    control = data[0]['records'][1]
+    control.update(frozen_blueprint_probabilities=raw, probabilities=actual)
+    assert preflight.assess_measurements(data)['status'] == 'FAIL'
+
+
+def test_capture_normalizes_reference_without_changing_played_probabilities(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from hunl_escher.game import load_hunl_game
+    from hunl_escher.modicum import HANDS
+    raw, actual = CLOUD_BLUEPRINT_ROWS[1]
+    game, spec = load_hunl_game(), preflight.POSITIONS[1]
+    view = preflight.fixed_position(game, spec).decision_view()
+    native = {view.native_actions[action]: value for action, value in actual.items()}
+    blueprint = SimpleNamespace(action_probabilities_from_view=lambda view: raw.copy())
+    policy = SimpleNamespace(action_probabilities_from_view=lambda *a, **kw: actual.copy(),
+        last_rows=None, beliefs=SimpleNamespace(likelihood=lambda view, action: np.full(len(HANDS), native[action])),
+        diagnostics=lambda: {}, close=lambda: None)
+    monkeypatch.setattr(preflight, 'search_factory', lambda *args: policy)
+    record = preflight._decision_record(game, blueprint, preflight.default_configurations(), spec,
+        worker_id=0, phase='production', arm='combined')
+    assert record['frozen_blueprint_probabilities'] == actual
+    assert record['probabilities'] == actual
 
 
 def test_equal_work_river_can_correctly_fall_back_identically():

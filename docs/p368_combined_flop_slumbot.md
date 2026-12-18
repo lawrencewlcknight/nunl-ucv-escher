@@ -59,6 +59,12 @@ Slumbot request. Qualification checks actual flop deployment, valid late
 search, action/likelihood consistency, deadlines and descendant cleanup.
 Historical throughput remains diagnostic only; no speed threshold is added.
 
+Preflight revision 2 compares normalized P368 reference probabilities with
+the unchanged played probabilities. This prevents float32 normalization noise
+from rejecting a valid fallback; the comparison tolerance remains `1e-8`.
+It is a checker correction only. Earlier prepared bundles must be refreshed
+before submission with this launcher.
+
 ## Duration and outputs
 
 The original limits remain: setup must finish within three hours of task start;
@@ -93,15 +99,15 @@ Preparation uses only the Python standard library and never starts paid work:
 ```bash
 cd /Users/lawrenceknight/Documents/deep_cfr_v3/hunl-ucv-escher
 python3 -S tools/launch_combined_flop_slumbot.py \
-  --run-name hunl-p368-combined-flop-slumbot-20261218 \
-  --output outputs/cloud-hunl-p368-combined-flop-slumbot-20261218
+  --run-name hunl-p368-combined-flop-slumbot-20261218-r2 \
+  --output outputs/cloud-hunl-p368-combined-flop-slumbot-20261218-r2
 ```
 
 Once the bundle exists, submit it with:
 
 ```bash
 python3 -S tools/launch_combined_flop_slumbot.py \
-  --submit-prepared outputs/cloud-hunl-p368-combined-flop-slumbot-20261218
+  --submit-prepared outputs/cloud-hunl-p368-combined-flop-slumbot-20261218-r2
 ```
 
 The launcher refuses an existing job, occupied output prefix or modified prepared

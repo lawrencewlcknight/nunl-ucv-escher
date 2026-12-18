@@ -32,6 +32,8 @@ def fixed_contract():
     fields.pop("evaluation_design")
     fields.pop("configurations")
     fields.update(experiment=cloud.EXPERIMENT, runtime_revision=1,
+        preflight_revision=2,
+        blueprint_reference_comparison="normalized_reference_against_unmodified_played_row",
         project=original.DEFAULT_PROJECT, region=original.DEFAULT_REGION,
         service_account=original.DEFAULT_SERVICE_ACCOUNT,
         machine=config.MACHINE_TYPE, machine_vcpus=config.MACHINE_VCPUS,

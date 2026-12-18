@@ -21,12 +21,13 @@ from .balanced_flop_preflight import (
     _measure, FLOP_POSITIONS as _FLOP_POSITIONS, verify_adapters)
 from .balanced_flop_evaluate import _live_group_members
 from .combined_affinity import allocate_cpu_sets
+from .modicum import normalise
 from .river_sweep_preflight import fixed_position
 from .search_evaluate import _write_json
 from .sweep_isolation_evaluate import (ARMS, DEFAULT_SEED, _initialize,
     _process_peak_bytes, decision_guard, default_configurations, search_factory)
 
-PREFLIGHT_REVISION = 2
+PREFLIGHT_REVISION = 3
 PREFLIGHT_SEED = 2026122301
 MAX_PREFLIGHT_SECONDS = 2700.
 MEASUREMENT_SLOP_SECONDS = .25
@@ -59,7 +60,10 @@ def _decision_record(game, blueprint, configurations, spec, *, worker_id, phase,
     policy = search_factory(arm, game, blueprint, configurations[arm], PREFLIGHT_SEED)
     # A separate frozen-policy query records the interpretation of the eventual
     # mixed row. It does not warm the candidate's own inference cache.
-    prior = dict(blueprint.action_probabilities_from_view(view))
+    # LoadedHUNLPolicy returns float32 softmax values. The played blueprint
+    # oracle normalizes these with float64 math.fsum; compare the same policy
+    # representation rather than rejecting harmless softmax mass roundoff.
+    prior = normalise(blueprint.action_probabilities_from_view(view))
     started, cpu = time.monotonic(), time.process_time()
     try:
         with decision_guard():
@@ -151,6 +155,28 @@ def _position_worker(checkpoint, configurations, specs, cpus, worker_id, phase,
         messages.put((worker_id, "done", dict(rollout_workers_stopped=cleanup)))
 
 
+def _blueprint_rows_match(reference, actual):
+    """Normalize only the reference; preserve every played probability.
+
+    Saved JSON has string action keys, while live records have integer keys.
+    Canonicalizing those keys must not hide missing actions or bad played mass.
+    """
+    if not isinstance(reference, dict) or not isinstance(actual, dict) or not actual:
+        return False
+    try:
+        expected = normalise(reference)
+        played = {int(action): float(value) for action, value in actual.items()}
+        played_mass = math.fsum(played.values())
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if (len(expected) != len(reference) or len(played) != len(actual)
+            or set(expected) != set(played)
+            or any(not math.isfinite(value) or value < 0 for value in played.values())):
+        return False
+    return (abs(played_mass - 1.) <= 1e-8
+            and all(abs(played[action] - value) <= 1e-8 for action, value in expected.items()))
+
+
 def _assess_flop(record, config):
     failures = []
     d = record["diagnostics"]
@@ -158,7 +184,7 @@ def _assess_flop(record, config):
         if d.get("searched_decisions", 0) or record["deployed_search_mixture"] != 0:
             failures.append("control unexpectedly searched on the flop")
         prior, actual = record.get("frozen_blueprint_probabilities", {}), record.get("probabilities", {})
-        if not actual or any(abs(actual.get(a, 0.) - prior.get(a, 0.)) > 1e-8 for a in set(actual) | set(prior)):
+        if not _blueprint_rows_match(prior, actual):
             failures.append("control flop action differs from P368")
         return failures
     accepted = d.get("flop_searched_decisions", 0)

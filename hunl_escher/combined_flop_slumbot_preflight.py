@@ -25,12 +25,13 @@ from .combined_slumbot_preflight import assess_measurement as _assess_late_measu
 from .combined_flop_slumbot_config import (
     WORKERS, SOLVER_THREADS, PREFLIGHT_MAX_SECONDS, search_configuration,
     verify_tested_sources)
+from .modicum import normalise
 from .river_sweep_preflight import fixed_position
 from .search_evaluate import _write_json
 from .sweep_isolation_evaluate import decision_guard, _process_peak_bytes
 
 POSITIONS = tuple(FLOP_POSITIONS) + tuple(LATE_POSITIONS)
-PREFLIGHT_REVISION = 1
+PREFLIGHT_REVISION = 2
 ADAPTER_MAX_SECONDS = 300.
 MEASUREMENT_SLOP_SECONDS = .25
 THREAD_ENVIRONMENT = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
@@ -134,7 +135,8 @@ def _decision_record(agent, spec, *, worker_id):
     state = fixed_position(load_hunl_game(agent.action_menu), spec)
     view = state.decision_view()
     policy = agent.policy
-    prior = dict(policy.blueprint.action_probabilities_from_view(view))
+    # Match BlueprintOracle's normalized policy, not raw float32 softmax mass.
+    prior = normalise(policy.blueprint.action_probabilities_from_view(view))
     probabilities, timings = {}, []
     original = policy.action_probabilities_from_view
     callback = agent.on_decision
@@ -293,6 +295,24 @@ def _measure(checkpoint, configuration, cpu_sets, deadline, *, worker_target=_po
         rollout_child_pids=sorted(children), error=error)
 
 
+def _blueprint_rows_match(reference, actual):
+    """Normalize only reference mass and canonicalize saved JSON action keys."""
+    if not isinstance(reference, dict) or not isinstance(actual, dict) or not actual:
+        return False
+    try:
+        expected = normalise(reference)
+        played = {int(action): float(value) for action, value in actual.items()}
+        played_mass = math.fsum(played.values())
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if (len(expected) != len(reference) or len(played) != len(actual)
+            or set(expected) != set(played)
+            or any(not math.isfinite(value) or value < 0 for value in played.values())):
+        return False
+    return (abs(played_mass - 1.) <= 1e-8
+            and all(abs(played[action] - value) <= 1e-8 for action, value in expected.items()))
+
+
 def assess_measurement(measurement, cpu_sets, configuration=None):
     config = search_configuration() if configuration is None else configuration
     records = measurement.get("records", [])
@@ -358,7 +378,7 @@ def assess_measurement(measurement, cpu_sets, configuration=None):
             failures.append(name + ": rejected flop strategy was deployed")
         else:
             prior, actual = row.get("frozen_blueprint_probabilities", {}), row.get("probabilities", {})
-            if not actual or any(abs(actual.get(a, 0.) - prior.get(a, 0.)) > 1e-8 for a in set(actual) | set(prior)):
+            if not _blueprint_rows_match(prior, actual):
                 failures.append(name + ": flop fallback differs from P368")
         if (d.get("flop_rollout_peak_active_workers", 0) >= 2
                 and d.get("flop_rollout_worker_tasks", 0) >= 2

@@ -16,6 +16,14 @@ from hunl_escher import combined_flop_slumbot_preflight as preflight
 from hunl_escher.combined_flop_slumbot_config import search_configuration
 
 
+# Connected flop: actual P368 vectors from the 20261218 failed head-to-head
+# qualification. Raw float32 softmax mass differs from one by 1.1228e-7.
+CLOUD_RAW_BLUEPRINT = {1: .31330740451812744, 2: .329804003238678,
+    4: .16714084148406982, 5: .189127117395401, 6: .000620745646301657}
+CLOUD_PLAYED_BLUEPRINT = {1: .31330736933916836, 2: .32980396620743846,
+    4: .16714082271706737, 5: .1891270961597231, 6: .0006207455766027434}
+
+
 def qualified_measurement():
     configuration = search_configuration()
     cpus = [list(range(12 * worker, 12 * (worker + 1))) for worker in range(4)]
@@ -141,6 +149,38 @@ def test_failed_admission_requires_the_actual_p368_fallback(defect):
     assert preflight.assess_measurement(measurement, cpus)["status"] == "FAIL"
 
 
+def test_real_float32_reference_accepts_identical_normalized_fallback():
+    measurement, cpus = qualified_measurement()
+    row = measurement['records'][0]
+    fallback(row)
+    row.update(frozen_blueprint_probabilities={str(k): v for k, v in CLOUD_RAW_BLUEPRINT.items()},
+               probabilities=CLOUD_PLAYED_BLUEPRINT.copy())
+    unchanged = deepcopy(measurement)
+    assert preflight.assess_measurement(measurement, cpus)['status'] == 'PASS'
+    assert measurement == unchanged
+    assert preflight.PREFLIGHT_REVISION == 2
+
+
+@pytest.mark.parametrize('defect', ['shifted', 'played_nan', 'played_negative', 'played_mass',
+    'played_missing', 'reference_nan', 'reference_negative', 'reference_empty', 'reference_missing'])
+def test_fallback_reference_normalization_cannot_hide_invalid_play(defect):
+    raw, actual = CLOUD_RAW_BLUEPRINT.copy(), CLOUD_PLAYED_BLUEPRINT.copy()
+    if defect == 'shifted': actual[1] += 2e-8; actual[2] -= 2e-8
+    elif defect == 'played_nan': actual[1] = float('nan')
+    elif defect == 'played_negative': actual[6] = -.001
+    elif defect == 'played_mass': actual = raw.copy()
+    elif defect == 'played_missing': actual.pop(6)
+    elif defect == 'reference_nan': raw[1] = float('nan')
+    elif defect == 'reference_negative': raw[6] = -.001
+    elif defect == 'reference_empty': raw = {}
+    elif defect == 'reference_missing': raw.pop(6)
+    measurement, cpus = qualified_measurement()
+    row = measurement['records'][0]
+    fallback(row)
+    row.update(frozen_blueprint_probabilities=raw, probabilities=actual)
+    assert preflight.assess_measurement(measurement, cpus)['status'] == 'FAIL'
+
+
 def mock_admission(monkeypatch, tmp_path):
     checkpoint = tmp_path / "P368.pkl"
     checkpoint.write_bytes(b"fixture")
@@ -234,7 +274,8 @@ def test_decision_fixture_exercises_live_choose_and_checks_played_policy(monkeyp
     calls = []
     class Policy:
         config = SimpleNamespace(seed=search_configuration()["seed"])
-        blueprint = SimpleNamespace(action_probabilities_from_view=lambda view: probabilities.copy())
+        blueprint = SimpleNamespace(action_probabilities_from_view=lambda view:
+            {action: value * 1.000000112282578 for action, value in probabilities.items()})
         last_rows = [probabilities.copy() for _ in HANDS]
         last_turn_deployed_mixture = 0.
         last_solve_diagnostics = {}
@@ -268,6 +309,7 @@ def test_decision_fixture_exercises_live_choose_and_checks_played_policy(monkeyp
         result = preflight._decision_record(agent, spec, worker_id=0)
         assert result["live_adapter_verified"] and result["immutable_actual_commit_verified"]
         assert result["probabilities"] == probabilities and result["selected_action"] == actions[0]
+        assert result['frozen_blueprint_probabilities'] == probabilities
         assert result["search_seed"] == search_configuration()["seed"]
     assert calls == ["choose", "policy"]
     assert agent.on_decision is None and policy.action_probabilities_from_view == original

@@ -21,6 +21,17 @@ def launcher(monkeypatch):
     return module
 
 
+def test_old_checker_bundle_cannot_be_submitted_even_with_valid_plan_digest(tmp_path, monkeypatch, launcher):
+    plan = launcher.build_bundle(tmp_path / "bundle")
+    plan.pop("preflight_revision")
+    plan.pop("blueprint_reference_comparison")
+    plan["plan_sha256"] = launcher.plan_digest(plan)
+    (tmp_path / "bundle" / "launch.json").write_text(json.dumps(plan))
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("No cloud call for stale checker"))
+    with pytest.raises(ValueError):
+        launcher.submit_prepared(tmp_path / "bundle")
+
+
 def test_offline_bundle_pins_tested_solver_and_resources(tmp_path, monkeypatch, launcher):
     monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("Preparation must remain offline"))
     root = tmp_path / "bundle"

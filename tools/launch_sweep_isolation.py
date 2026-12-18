@@ -27,6 +27,8 @@ verify_empty_prefix = original.verify_empty_prefix
 def fixed_contract():
     fields = original.fixed_contract()
     fields.update(experiment=cloud.EXPERIMENT, runtime_revision=2,
+        preflight_revision=3,
+        blueprint_reference_comparison="normalized_reference_against_unmodified_played_row",
         project=original.DEFAULT_PROJECT, region=original.DEFAULT_REGION,
         service_account=original.DEFAULT_SERVICE_ACCOUNT,
         evaluation_design=dict(cloud.EVALUATION_DESIGN),

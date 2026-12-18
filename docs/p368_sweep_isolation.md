@@ -97,6 +97,15 @@ is descriptive rather than fixed-sample confirmation of improvement.
 
 ## Prepare and submit
 
+The first run stopped before scoring because qualification compared raw
+float32 blueprint probabilities with the control's normalized probabilities.
+The largest difference was `5.961343452209888e-8`; normalizing the reference
+made every control flop row match exactly. Preflight revision 3 normalizes the
+reference using the playing agent's existing normalization, while retaining
+the `1e-8` comparison tolerance and every other gate. The playing algorithms,
+hardware and time budgets are unchanged. The retry uses a separate job and
+output prefix; the failed run remains available for audit.
+
 Preparation is offline and uses only the Python standard library. An older
 prepared directory must first be preserved under a different name; the launcher
 never overwrites existing bundles. Revision 1 plans cannot be submitted with the
@@ -105,15 +114,15 @@ amended launcher.
 ```bash
 cd /Users/lawrenceknight/Documents/deep_cfr_v3/hunl-ucv-escher
 python3 -S tools/launch_sweep_isolation.py \
-  --run-name hunl-p368-sweep-isolation-20261218 \
-  --output outputs/cloud-hunl-p368-sweep-isolation-20261218
+  --run-name hunl-p368-sweep-isolation-20261218-r2 \
+  --output outputs/cloud-hunl-p368-sweep-isolation-20261218-r2
 ```
 
 Submission is a separate explicit operation:
 
 ```bash
 python3 -S tools/launch_sweep_isolation.py \
-  --submit-prepared outputs/cloud-hunl-p368-sweep-isolation-20261218
+  --submit-prepared outputs/cloud-hunl-p368-sweep-isolation-20261218-r2
 ```
 
 Submission validates the immutable prepared bundle, pinned P368 manifest, unique
