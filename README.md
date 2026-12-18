@@ -72,6 +72,14 @@ parallel continuation generation, stratified sampling, potential-aware hand
 clusters and branch-specific support/stability gates. It compares the candidate
 with the existing compiled turn/river agent using fresh duplicate deals.
 
+The [combined-plus-balanced-flop Slumbot experiment](docs/p368_combined_flop_slumbot.md)
+reuses the combined-Slumbot benchmark with `CombinedBalancedFlopPolicy`: 4,000
+private hands, four sessions on one `c4-standard-48`, and 60-second decisions.
+Each session has twelve dedicated CPUs and ten rollout workers sharing its CPU
+set. Native, continuation and concurrent-position checks precede live play;
+all rollout descendants must stop at completion or interruption. There is no
+pilot, retraining, public leaderboard entry or automatic submission.
+
 The [P368 flop-rollout search experiment](docs/p368_flop_search.md) adds sampled
 bilateral flop search to the tested compiled turn/river agent. A fixed 1,000-hand
 duplicate-deal comparison runs on one `c4-standard-24`, with two matches and
