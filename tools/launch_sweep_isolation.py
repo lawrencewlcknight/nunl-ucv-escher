@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare twelve hours of P368 throughput-versus-sweep play on one c4-standard-24."""
+"""Prepare twelve hours of combined search versus added balanced flop search."""
 from __future__ import annotations
 
 import argparse
@@ -26,15 +26,17 @@ verify_empty_prefix = original.verify_empty_prefix
 
 def fixed_contract():
     fields = original.fixed_contract()
-    fields.update(experiment=cloud.EXPERIMENT, runtime_revision=1,
+    fields.update(experiment=cloud.EXPERIMENT, runtime_revision=2,
         project=original.DEFAULT_PROJECT, region=original.DEFAULT_REGION,
         service_account=original.DEFAULT_SERVICE_ACCOUNT,
         evaluation_design=dict(cloud.EVALUATION_DESIGN),
-        configurations_by_threads={str(n): cloud.policy_configurations(n) for n in (8, 12)},
-        configurations=cloud.policy_configurations(8), fresh_groups=None, total_hands=None,
+        configurations_by_threads={"12": cloud.policy_configurations(12)},
+        configurations=cloud.policy_configurations(12), fresh_groups=None, total_hands=None,
         machine="c4-standard-24", cpu_milli=24000, memory_mib=84000,
-        workers=3, native_threads_per_worker=8,
-        preferred_layout=dict(workers=3, threads=8), fallback_layout=dict(workers=2, threads=12),
+        workers=2, native_threads_per_worker=12,
+        fixed_layout=dict(workers=2, threads=12),
+        candidate_rollout_workers_per_match=10,
+        rollout_workers_share_match_cpu_set=True,
         allocation_selected_before_play=True, allocation_selection_uses_poker_scores=False,
         task_max_seconds=cloud.TASK_MAX_SECONDS, setup_max_seconds=cloud.SETUP_MAX_SECONDS,
         preflight_max_seconds=cloud.PREFLIGHT_MAX_SECONDS,
@@ -42,36 +44,37 @@ def fixed_contract():
         scored_play_seconds=cloud.PLAY_SECONDS, play_starts_after_all_workers_ready=True,
         finalization_reserve_seconds=cloud.FINALIZATION_RESERVE_SECONDS,
         task_budget_includes="up to 3h setup including bounded engineering qualification, up to 30min worker initialization, exactly 12h scored play, and 30min shutdown, summary and publication reserve",
-        candidate_policy="SweepIsolationPolicy", control_policy="SweepIsolationPolicy",
-        candidate_arm="sweep", control_arm="sampled",
+        candidate_policy="CombinedBalancedFlopPolicy", control_policy="CombinedSearchPolicy",
+        candidate_arm="balanced_flop", control_arm="combined",
         shared_solver="CombinedRangeSearch resident throughput engine",
-        isolated_configuration_field="batch_size",
+        isolated_component="balanced flop search",
         historical_results_pooled=False, pilot_groups=0, exploratory=True,
         time_censored_completed_pairs_descriptive=True,
         common_late_iteration_ceiling=cloud.COMMON_LATE_ITERATIONS,
         previous_parallel_late_iteration_ceiling=65536,
         common_ceiling_rationale="Both agents receive 1048576 iterations so 60-second decisions, including finalization, determine the computational allowance instead of the old 65536 ceiling.",
         protected_output_uris=list(cloud.PROTECTED_OUTPUT_URIS),
-        native_verification_required=["sampled", "sweep"],
+        native_verification_required=["sweep", "flop", "balanced_continuations"],
         preflight_pass_required=True, admission_gate_passed_required=True,
         quality_gate_failure_starts_no_play=True,
-        candidate_minimum_full_sweeps=64, control_minimum_sampled_updates=64,
-        previous_control_minimum_sampled_updates=512,
+        candidate_minimum_full_sweeps=64, control_minimum_full_sweeps=64,
         common_minimum_learning_updates=64,
-        admission_rationale="Both arms require 64 completed learning updates, plus the same board-coverage gate. The sampled control therefore differs from its historical 512-update admission setting. Sweeps and sampled updates have different coverage and cost; equal counts are not a convergence guarantee.",
-        candidate_public_cards_per_sweep=48, candidate_updates_per_complete_sweep=1,
+        admission_rationale="Both arms retain the combined solver's 64-complete-sweep admission and board-coverage gates. Candidate flop deployment additionally requires the tested branch-support, effective-sample-size and strategy-stability checks; failure preserves P368. These are not convergence guarantees.",
+        common_public_cards_per_sweep=48, common_updates_per_complete_sweep=1,
         sweep_profile_frozen=True, incomplete_sweeps_discarded=True,
         retained_late_average_delay=16, retained_blueprint_prior_iterations=64,
         admission_threshold_is_convergence_guarantee=False,
         shared_optimizations=["resident learning tables", "persistent native worker team",
             "live/staging buffer switch instead of full-array commit copies",
             "coalesced dispatch and work-dependent task granularity"],
-        candidate_only_change="coordinated 48-public-card frozen-profile turn sweeps instead of one sampled river card per turn update",
-        matched_river_solver=True,
-        unchanged_early_policy="frozen P368 preflop and flop",
+        candidate_only_change="tested balanced flop search, with parallel continuations, stratified private-hand sampling, potential-aware buckets and branch-specific support/stability admission",
+        matched_turn_and_river_solver=True, matched_river_solver=True,
+        unchanged_early_policy="frozen P368 preflop; control also uses P368 on flop",
+        continuation_model="Four continuation choices: P368 plus fold-, call- and raise-biased policies, without nested combined turn/river search",
+        continuation_model_matches_live_late_search=False,
         cpu_affinity="topology-aware disjoint match allocations; same allocation for both agents",
         assignment="persistent match workers with dynamic whole-duplicate-pair assignment",
-        clock_limit_stops_inflight_play=True,
+        clock_limit_stops_inflight_play=True, rollout_descendants_stopped_required=True,
         no_new_hands_after_deadline=True,
         automatic_summary=True, verified_worker_shutdown_required=True,
         provisioning_and_queue_time_additional=True,
@@ -127,13 +130,20 @@ def make_job(plan):
 
 def verify_source_archive(path):
     required = {
-        "hunl_escher/sweep_isolation_search.py", "hunl_escher/combined_range_search.py",
+        "hunl_escher/combined_balanced_flop_search.py", "hunl_escher/combined_search.py",
+        "hunl_escher/combined_range_search.py",
         "hunl_escher/sweep_isolation_preflight.py", "hunl_escher/sweep_isolation_evaluate.py",
         "hunl_escher/sweep_isolation_cloud.py",
         "hunl_escher/parallel_search.py", "hunl_escher/parallel_range_search.py",
         "hunl_escher/parallel_kernel.cpp",
         "hunl_escher/throughput_range_search.py", "hunl_escher/throughput_kernel.cpp",
         "hunl_escher/combined_kernel.cpp", "hunl_escher/combined_affinity.py",
+        "hunl_escher/balanced_flop_search.py", "hunl_escher/balanced_flop_rollouts.py",
+        "hunl_escher/balanced_flop_admission.py", "hunl_escher/balanced_flop_buckets.py",
+        "hunl_escher/balanced_flop_validation.py", "hunl_escher/balanced_flop_evaluate.py",
+        "hunl_escher/balanced_flop_cloud.py", "hunl_escher/flop_search_cloud.py",
+        "hunl_escher/flop_search.py", "hunl_escher/flop_rollouts.py",
+        "hunl_escher/flop_solver.py", "hunl_escher/flop_kernel.cpp",
     }
     with tarfile.open(path) as archive:
         members = archive.getmembers()
@@ -151,9 +161,9 @@ def submission_commands(directory, plan):
 def build_bundle(output=DEFAULT_OUTPUT, *, run_name=DEFAULT_RUN_NAME):
     plan = dict(fixed_contract(), job_name=run_name,
         uri=original.DEFAULT_BUCKET + "/" + run_name, source_sha256="0" * 64,
-        interpretation="A fresh fixed-time study: 12 hours of scored play begins only after engineering qualification and all match workers are ready. All complete duplicate pairs contribute to the main estimate; incomplete work is explicitly recorded, with no pilot, fixed hand target, historical pooling, or score-dependent stopping. Both arms use the same compiled resident throughput engine. The candidate evaluates coordinated 48-river sweeps; the control samples one public river card per turn update. Batch size is the only policy configuration difference; both arms share the 64-update admission threshold and all board-coverage requirements. This changes the sampled control admission from the historical 512 updates, and does not equate coverage or establish convergence. P368 preflop/flop, betting tree, 60-second decision limit including finalization, and common iteration ceiling remain matched. Timed completed-pair estimates and confidence intervals are descriptive because hand duration can affect inclusion.",
-        runtime_rationale="One c4-standard-24 preferably runs three matches with eight native threads each. Bounded simultaneous-load qualification selects this layout only if its predeclared engineering gates pass; otherwise use two matches with twelve threads if qualified. A 16-hour task cap includes up to three hours of bootstrap/verification/preflight, up to thirty minutes worker initialization, twelve hours play, and thirty minutes for shutdown, summary and publication. Setup failure never silently shortens the requested play window. Queue/provisioning time is additional.",
-        cleanup="At the play deadline cancel in-flight play, stop and verify workers, summarize complete and incomplete samples, upload allowlisted analytics, then exit. Google Batch releases the sole worker VM. No retries, automatic extension, chat monitor, training or external benchmark. Prior runs and frozen P368 remain read-only.")
+        interpretation="Amended fresh fixed-time study, runtime revision 2: twelve hours of scored play begins only after engineering qualification and all match workers are ready. Both agents use frozen P368 with advanced search, the compiled parallel throughput-optimised solver and coordinated 48-river sweeps. Only the candidate adds the tested balanced flop search; the control plays P368 on flop. Preflop, live turn/river engine and settings, 60-second decision budget including finalization, and 1048576 late iteration ceiling remain matched. Candidate rollout continuations have four choices: P368 plus fold-, call- and raise-biased policies, not nested combined search, so their values approximate the deployed late-street policy. All complete seat-swapped duplicate pairs enter the main estimate, with no pilot, fixed hand target, historical pooling or score-dependent stopping. Partial pairs are recorded separately. Timed completed-pair confidence intervals are descriptive because hand duration can affect inclusion.",
+        runtime_rationale="One c4-standard-24 runs two matches with twelve native threads each on disjoint CPU sets. Each candidate has ten persistent rollout worker processes sharing its match CPU set; flop rollout work and native late-street solving occur at different decisions. The fixed layout preserves the tested balanced-flop allocation. A 16-hour task cap includes up to three hours of bootstrap/verification/preflight, up to thirty minutes worker initialization, twelve hours play, and thirty minutes for shutdown, summary and publication. Setup failure never silently shortens the requested play window. Queue/provisioning time is additional.",
+        cleanup="At the play deadline cancel in-flight play, stop and verify match workers and all rollout descendants, summarize complete and incomplete samples, upload allowlisted analytics, then exit. Google Batch releases the sole worker VM. No retries, automatic extension, chat monitor, training or external benchmark. Prior runs and frozen P368 remain read-only.")
     validate_plan(plan)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)

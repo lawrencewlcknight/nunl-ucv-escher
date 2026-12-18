@@ -17,11 +17,12 @@ from queue import Empty
 import time
 
 from . import throughput_search_evaluate as shared
+from . import balanced_flop_evaluate as balanced
 from .combined_affinity import allocate_cpu_sets, apply_cpu_set
 from .evaluation_stats import estimate
 from .search_evaluate import _write_json
 
-ARMS = ("sweep", "sampled")
+ARMS = ("balanced_flop", "combined")
 DEFAULT_SEED = 20261223
 PLAY_SECONDS = 12 * 3600
 INITIALIZATION_MAX_SECONDS = 1800
@@ -38,28 +39,36 @@ INFERENCE_CAVEAT = (
     "time censoring can favor shorter hands and intervals are descriptive, not a fixed-sample "
     "confirmatory guarantee. Partial pairs and all fallbacks remain in attempt diagnostics. "
     "Two hands of a duplicate pair are one independent dealt observation. Positive bb/100 "
-    "favors full river sweeps over sampled-river search using the same throughput-optimised compiled solver."
+    "favors adding balanced flop search to the shared throughput-optimised compiled turn/river solver with full river sweeps."
 )
 
 
-def default_configurations(threads=8):
-    from .sweep_isolation_search import SweepIsolationConfig
+def default_configurations(threads=12):
+    from .combined_search import CombinedSearchConfig
+    from .combined_balanced_flop_search import CombinedBalancedFlopConfig
+    if threads != 12:
+        raise ValueError("The fixed study uses two twelve-thread match teams")
     common = dict(seed=DEFAULT_SEED, max_decision_seconds=DECISION_SECONDS,
         solver_threads=threads, max_memory_bytes=16 * 1024**3,
         late_iterations=COMMON_ITERATION_CEILING, late_max_nodes=2147483647,
-        late_prior_iterations=64, late_average_delay=16, turn_min_iterations=64)
-    return json.loads(json.dumps({arm: asdict(SweepIsolationConfig(**common, batch_size=batch))
-        for arm, batch in (("sweep", 48), ("sampled", 1))}))
+        late_prior_iterations=64, late_average_delay=16, turn_min_iterations=64,
+        batch_size=48)
+    return json.loads(json.dumps(dict(
+        balanced_flop=asdict(CombinedBalancedFlopConfig(**common, parallel_rollout_workers=10)),
+        combined=asdict(CombinedSearchConfig(**common)))))
 
 
 def search_factory(arm, game, blueprint, config, seed):
     if arm not in ARMS:
         raise ValueError("Unknown search arm")
-    from .sweep_isolation_search import SweepIsolationConfig, SweepIsolationPolicy
-    expected_batch = 48 if arm == "sweep" else 1
-    if config.get("batch_size") != expected_batch:
-        raise ValueError("Search arm and public-river integration mode disagree")
-    return SweepIsolationPolicy(game, blueprint, SweepIsolationConfig(**dict(config, seed=seed)))
+    if config.get("batch_size") != 48:
+        raise ValueError("Both arms require identical full river-sweep integration")
+    if arm == "balanced_flop":
+        from .combined_balanced_flop_search import CombinedBalancedFlopConfig, CombinedBalancedFlopPolicy
+        return CombinedBalancedFlopPolicy(game, blueprint,
+            CombinedBalancedFlopConfig(**dict(config, seed=seed)))
+    from .combined_search import CombinedSearchConfig, CombinedSearchPolicy
+    return CombinedSearchPolicy(game, blueprint, CombinedSearchConfig(**dict(config, seed=seed)))
 
 
 def duplicate_group(game, blueprint, configurations, **kwargs):
@@ -75,16 +84,27 @@ def _initialize(checkpoint, configurations):
     from .checkpointing import LoadedHUNLPolicy, load_checkpoint_payload
     from .game import load_hunl_game
     from .combined_range_search import warmup_compiled as warmup_combined
+    from .flop_solver import warmup_compiled as warmup_flop
+    from .balanced_flop_rollouts import get_worker_pool
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     payload = load_checkpoint_payload(checkpoint)
     game = load_hunl_game(payload["game"]["action_menu"])
     warmup_combined()
-    return game, LoadedHUNLPolicy(game, checkpoint)
+    warmup_flop()
+    blueprint = LoadedHUNLPolicy(game, checkpoint)
+    get_worker_pool(configurations["balanced_flop"]["parallel_rollout_workers"],
+        action_menu=game.action_menu,
+        feature_encoder_metadata=blueprint.feature_encoder.metadata())
+    return game, blueprint
 
 
 def _worker_loop(worker_id, tasks, messages, checkpoint, configurations, *, cpu_sets):
     try:
+        # A dedicated group lets parent cancellation stop every rollout child,
+        # even when this match process is interrupted during native search.
+        if hasattr(os, "setsid"):
+            os.setsid()
         affinity = apply_cpu_set(cpu_sets[worker_id])
         game, blueprint = _initialize(checkpoint, configurations)
         def emit(event, row):
@@ -92,7 +112,8 @@ def _worker_loop(worker_id, tasks, messages, checkpoint, configurations, *, cpu_
             if event == "result":
                 row["finished_monotonic"] = time.monotonic()
             messages.put((worker_id, event, row))
-        messages.put((worker_id, "ready", dict(pid=os.getpid(), cpu_affinity=affinity)))
+        messages.put((worker_id, "ready", dict(pid=os.getpid(), cpu_affinity=affinity,
+            rollout_workers=configurations["balanced_flop"]["parallel_rollout_workers"])))
         while True:
             task = tasks.get()
             if task is None:
@@ -103,11 +124,16 @@ def _worker_loop(worker_id, tasks, messages, checkpoint, configurations, *, cpu_
             emit("result", row)
     except BaseException as exc:
         messages.put((worker_id, "error", f"{type(exc).__name__}: {exc}"))
+    finally:
+        from .balanced_flop_rollouts import shutdown_worker_pools
+        shutdown_worker_pools()
 
 
-class HeadToHeadRunner(shared.HeadToHeadRunner):
+class HeadToHeadRunner(balanced.HeadToHeadRunner):
     """Persistent workers and a dynamic queue of whole duplicate pairs."""
-    def __init__(self, checkpoint, configurations, workers, seed, threads=8):
+    def __init__(self, checkpoint, configurations, workers, seed, threads=12):
+        if (workers, threads) != (2, 12):
+            raise ValueError("The fixed study requires two twelve-thread match teams")
         self.cpu_sets = allocate_cpu_sets(workers, threads)
         self.ready_records = {}
         super().__init__(checkpoint, configurations, workers, seed, threads,
@@ -253,8 +279,20 @@ def _diagnostics(rows):
                 / attempts if attempts else None))
     result["river_integration_quality"] = quality
     result["iteration_scope"] = ("One complete turn sweep is one CFR round. "
-        "The sampled arm evaluates one public river per round; the sweep arm evaluates all 48. "
-        "Both apply the same admission and blueprint-mixture rules to completed CFR rounds.")
+        "Both arms evaluate all 48 public rivers and apply identical admission and "
+        "blueprint-mixture rules to completed CFR rounds. Candidate flop rounds are reported separately.")
+    # Retain the tested balanced-flop quality and child-CPU accounting under
+    # its unchanged arm name; the historical helper names its control parallel.
+    mapped = []
+    for row in rows:
+        mapped.append({key: {("parallel" if arm == "combined" else arm): record
+            for arm, record in value.items()} if isinstance(value, dict)
+            and any(arm in value for arm in ARMS) else value
+            for key, value in row.items()})
+    extra = balanced._diagnostics(mapped)
+    for key in ("balanced_flop_quality", "balanced_flop_resource_usage",
+                "cpu_measurement_scope", "memory_scope"):
+        result[key] = extra[key]
     return result
 
 
@@ -268,13 +306,14 @@ def summarize(rows, *, alpha=.05):
     if result:
         result.update(confirmatory=False, exploratory=True, conclusion="time_bounded_descriptive")
     diagnostics = _diagnostics(rows)
-    meaningful = all(diagnostics["search_diagnostics"][arm].get("street_2_searched", 0) > 0
-                     for arm in ARMS)
+    meaningful = (diagnostics["search_diagnostics"]["balanced_flop"].get("flop_searched_decisions", 0) > 0
+        and all(sum(diagnostics["search_diagnostics"][arm].get(f"street_{street}_searched", 0)
+                    for street in (2, 3)) > 0 for arm in ARMS))
     return dict(completed_groups=len(rows), completed_hands=2 * len(rows),
         independent_dealt_observations=len(rows), random_achieved_sample_size=True,
         result=result, **diagnostics, comparison_meaningful=meaningful, alpha=alpha,
         inference_label="DESCRIPTIVE_TIME_BOUNDED", inference_caveat=INFERENCE_CAVEAT,
-        search_coverage_caveat=None if meaningful else "At least one arm never deployed turn search; river integration was not compared in actual play.")
+        search_coverage_caveat=None if meaningful else "Candidate never deployed balanced flop search or at least one arm never deployed late-street search.")
 
 
 def validate_qualification(qualification, checkpoint_hash, *, seed=DEFAULT_SEED):
@@ -285,8 +324,8 @@ def validate_qualification(qualification, checkpoint_hash, *, seed=DEFAULT_SEED)
         raise ValueError("Qualification checkpoint hash differs from the scored P368 checkpoint")
     layout = qualification.get("selected_layout", {})
     workers, threads = layout.get("workers"), layout.get("threads")
-    if (workers, threads) not in ((3, 8), (2, 12)):
-        raise ValueError("Qualification must select three eight-thread or two twelve-thread matches")
+    if (workers, threads) != (2, 12):
+        raise ValueError("Qualification must use the fixed two twelve-thread matches")
     configurations = default_configurations(threads=threads)
     for config in configurations.values():
         config["seed"] = seed
@@ -305,32 +344,30 @@ def _summary_markdown(report):
     def number(value): return "—" if value is None else f"{value:.2f}"
     for arm in ARMS:
         counts = diagnostics.get("search_diagnostics", {}).get(arm, {})
-        for street, street_name in ((2, "turn"), (3, "river")):
+        for street, street_name in ((1, "flop"), (2, "turn"), (3, "river")):
             key = str(street)
             timing = diagnostics.get("decision_timing_by_street", {}).get(arm, {}).get(key, {})
             throughput = diagnostics.get("solver_throughput_by_street", {}).get(arm, {}).get(key, {})
             cpu = diagnostics.get("decision_resource_usage_by_street", {}).get(arm, {}).get(key, {})
             count = timing.get("count", 0)
-            applied = counts.get(f"street_{street}_searched", 0)
+            applied = counts.get("flop_searched_decisions" if street == 1 else f"street_{street}_searched", 0)
             fallback = f"{max(0, count - applied)}/{count}" if count else "—"
             latencies = "/".join(number(timing.get(name + "_seconds")) for name in
                                   ("mean", "median", "min", "max"))
             engineering.append(f"| {arm} | {street_name} | {number(throughput.get('iterations_per_solver_second'))} "
                 f"| {number(cpu.get('mean_effective_cores_cpu_over_wall'))} | {latencies} | {fallback} |")
-    quality = diagnostics.get("river_integration_quality", {}).get("sweep", {})
     engineering_text = ("\nEngineering measurements across completed and partial attempts:\n\n"
-        "| Agent | Street | Complete rounds/s | CPU seconds/wall second | Decision seconds: mean/median/min/max | Fallbacks/decisions |\n"
+        "| Agent | Street | Complete rounds/s | Parent CPU seconds/wall second | Decision seconds: mean/median/min/max | Fallbacks/decisions |\n"
         "| --- | --- | ---: | ---: | --- | ---: |\n" + "\n".join(engineering) + "\n\n"
-        f"Candidate complete turn sweeps: {quality.get('completed_full_sweeps', 0):,}; "
-        f"card evaluations: {quality.get('public_card_evaluations', 0):,}. "
-        "A candidate turn round evaluates all 48 public rivers; a control round samples one. "
-        "These work rates are not interchangeable learning-round counts. Both require at least 64 completed CFR rounds, "
-        "all 48 river cards and at least four updates per card before turn deployment. "
-        "The common 64-round minimum replaces the historical sampled agent's 512-round setting for this new comparison. "
-        "CPU ratios are measured averages, not peak thread counts. "
-        f"Peak worker RSS: {diagnostics.get('peak_worker_rss_bytes', 0) / 1024**3:.2f} GiB. "
-        "An interrupted native decision has only its last available diagnostics.\n")
-    return ("# P368 river sweep versus sampled river: shared throughput solver\n\n"
+        "Both agents use the same complete 48-card turn sweeps, 64-round minimum, card coverage requirements "
+        "and blueprint mixture. Candidate flop search adds balanced parallel continuation rollouts and "
+        "branch-support/stability admission; unsupported decisions retain P368. Its continuation estimates "
+        "use P368 and biased policies, rather than nesting the combined late-street solver. "
+        "The full report contains flop support, stability, continuation precision and rollout-child CPU measurements. "
+        "CPU ratios in the table exclude rollout subprocesses. "
+        f"Peak match-parent RSS: {diagnostics.get('peak_worker_rss_bytes', 0) / 1024**3:.2f} GiB "
+        "(excludes rollout-child memory). Interrupted decisions have only their last available diagnostics.\n")
+    return ("# P368 combined search with versus without balanced flop search\n\n"
         f"Status: **{report['status']}**.\n\n"
         f"Completed {report['completed_hands']:,} scored hands in {report['completed_groups']:,} "
         f"independent duplicate pairs. Candidate score: **{score}**.\n\n"
@@ -340,13 +377,13 @@ def _summary_markdown(report):
         f"Incomplete pairs: {len(report.get('partial_groups', []))}; completed hands excluded from "
         f"those partial pairs: {report.get('completed_unpaired_hands', 0)}. "
         "No pilot, no fixed hand target, no score-dependent stopping.\n\n"
-        f"Workers stopped: **{report.get('workers_stopped', False)}**.\n\n"
+        f"Match workers and rollout descendants stopped: **{report.get('workers_stopped', False)}**.\n\n"
         f"{INFERENCE_CAVEAT}\n" + engineering_text
         + (f"\nFailure: {report['error']}\n" if report.get("error") else ""))
 
 
 def evaluate_with_runner(runner, output, *, identity, configurations, qualification,
-                         workers=3, threads=8, seed=DEFAULT_SEED, alpha=.05,
+                         workers=2, threads=12, seed=DEFAULT_SEED, alpha=.05,
                          source_metadata=None, clock=time.monotonic, play_seconds=PLAY_SECONDS,
                          on_play_start=None):
     """Testable lifecycle; production run_evaluation fixes play_seconds to 43200."""
@@ -364,17 +401,22 @@ def evaluate_with_runner(runner, output, *, identity, configurations, qualificat
     budget = dict(decision_seconds=DECISION_SECONDS, hard_guard_seconds=HARD_DECISION_SECONDS,
         common_iteration_ceiling=COMMON_ITERATION_CEILING, candidate_turn_minimum_rounds=64,
         control_turn_minimum_rounds=64, candidate_public_rivers_per_turn_round=48,
-        control_public_rivers_per_turn_round=1, shared_minimum_distinct_river_cards=48,
+        control_public_rivers_per_turn_round=48, shared_minimum_distinct_river_cards=48,
         shared_minimum_updates_per_river_card=4, max_memory_bytes_per_worker=16 * 1024**3,
-        iteration_scope="one complete 48-card sweep is one candidate CFR update, not 48 updates")
-    design = dict(experiment="hunl_p368_sweep_isolation_timed_12h_v1", identity=identity,
+        iteration_scope="one complete 48-card sweep is one CFR update for both arms, not 48 updates",
+        candidate_rollout_workers_per_match=10,
+        compute_caveat="Candidate adds flop computation; equal decision limits do not equalize total hand compute")
+    design = dict(experiment="hunl_p368_combined_balanced_flop_timed_12h_v2", identity=identity,
         source_metadata=source_metadata, configurations=configurations, workers=workers,
         native_threads_per_worker=threads, torch_threads_per_worker=1, blas_threads_per_worker=1,
         seed=seed, alpha=alpha, plan=plan, budget=budget, qualification=qualification,
-        historical_results_pooled=False, earlier_streets="same frozen P368 preflop and flop",
-        candidate="P368 advanced search with throughput-optimised compiled solver and full river sweep",
-        control="P368 advanced search with the same throughput-optimised compiled solver and sampled river",
-        isolated_change="turn public-river integration: full 48-card frozen-profile sweep versus one sampled card",
+        historical_results_pooled=False, earlier_streets="same frozen P368 preflop; only candidate searches flop",
+        candidate="P368 advanced search with throughput-optimised compiled solver, full river sweep and balanced flop search",
+        control="P368 advanced search with the same throughput-optimised compiled solver and full river sweep",
+        isolated_change="balanced flop search; identical combined turn/river search",
+        continuation_model="Balanced flop payoffs use four continuations: frozen P368 plus fold-, call- and raise-biased policies, not nested combined search",
+        rollout_workers_per_match=10,
+        phase_scheduling="Flop rollout workers and native late-street search run in sequential decision phases within each 12-CPU match team",
         shared_turn_admission_rounds=64,
         shared_turn_mixture_rule="completed CFR rounds / (completed CFR rounds + 64); never card-evaluation count", cpu_affinity="disjoint equal sets preserving physical-core SMT siblings",
         shared_deadline_finalization_revision=DEADLINE_FINALIZATION_REVISION,
@@ -449,7 +491,7 @@ def evaluate_with_runner(runner, output, *, identity, configurations, qualificat
             report.update(status="EVALUATION_ERROR", error=f"Worker shutdown failed: {type(exc).__name__}: {exc}")
         stopped = shared._runner_workers_stopped(runner)
         if not stopped:
-            report.update(status="EVALUATION_ERROR", error="Native worker shutdown could not be verified")
+            report.update(status="EVALUATION_ERROR", error="Match worker and rollout-descendant shutdown could not be verified")
         report.update(workers_stopped=stopped, partial_groups=partial_rows,
             completed_unpaired_hands=sum(len(row.get("legs_bb", [])) for row in partial_rows),
             attempted_groups=collection.get("attempted_groups", len(rows) + len(partial_rows)),
@@ -477,7 +519,7 @@ def run_evaluation(checkpoint, output, *, qualification, source_metadata=None, s
                    on_play_start=None):
     from .checkpointing import sha256_file
     if type(seed) is not int or seed != DEFAULT_SEED:
-        raise ValueError("The fresh river-integration study has a fixed seed")
+        raise ValueError("The fresh combined-plus-balanced-flop study has a fixed seed")
     checkpoint_hash = sha256_file(checkpoint)
     workers, threads, configurations = validate_qualification(qualification, checkpoint_hash, seed=seed)
     identity = dict(checkpoint_sha256=checkpoint_hash, frozen=True)

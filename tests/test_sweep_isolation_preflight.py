@@ -1,126 +1,134 @@
-"""Resource selection is predeclared, fully measured, and independent of scores."""
+"""Fixed-layout qualification isolates flop search and rejects unsafe evidence."""
 from copy import deepcopy
-from types import SimpleNamespace
-import time
-
 import pytest
 
 from hunl_escher import sweep_isolation_preflight as preflight
 
 
-def measurements(ratio=1.):
+def measurements():
     data = []
-    for threads, workers in ((12, 2), (8, 3)):
+    for phase, specs in (("production", preflight.POSITIONS), ("late_parity", preflight.LATE_POSITIONS)):
         records = []
-        for worker in range(workers):
-            for spec in preflight.POSITIONS:
+        for worker in range(2):
+            for spec in specs:
                 for arm in preflight.ARMS:
-                    rounds = 128 if arm == 'sweep' and spec['street'] == 2 else 2048
-                    if threads == 8:
-                        rounds = int(rounds * ratio)
-                    mixture = rounds / (rounds + 64.)
-                    swept = arm == 'sweep' and spec['street'] == 2
+                    rounds = preflight.LATE_PARITY_ITERATIONS if phase == 'late_parity' else 128
+                    flop = spec['street'] == 1
+                    searched = not flop or arm == 'balanced_flop'
+                    mixture = .5 if flop and searched else 0. if flop else rounds / (rounds + 64.)
+                    prior = {1: .5, 3: .5}
+                    probs = {1: .6, 3: .4} if searched else prior.copy()
+                    d = dict(searched_decisions=int(searched), late_completed_iterations=0 if flop else rounds)
+                    if flop and searched:
+                        d.update(flop_searched_decisions=1, flop_actual_bucket_updates=32,
+                            flop_completed_batches=64, flop_branch_coverage_min_sum=.9,
+                            flop_actual_bucket_ess=16., flop_stability_checks=8,
+                            flop_stability_tv_max_sum=.01, flop_rollout_peak_active_workers=10,
+                            flop_rollout_worker_tasks=20, flop_rollout_worker_cpu_seconds=100.)
                     cards = [c for c in range(52) if c not in spec['board'][:4]]
-                    board_counts = {str(c): rounds if swept else rounds // 48 + int(i < rounds % 48)
-                                    for i, c in enumerate(cards)}
                     records.append(dict(worker_id=worker, position=spec['name'], street=spec['street'],
-                        arm=arm, wall_seconds=59.5, immutable_actual_commit_verified=True,
-                        cpu_affinity=list(range(worker * threads, (worker + 1) * threads)),
-                        deployed_search_mixture=mixture,
-                        diagnostics=dict(searched_decisions=1, late_completed_iterations=rounds),
-                        solver_diagnostics=dict(completed_full_sweeps=rounds if swept else 0,
-                            completed_card_evaluations=(48 if swept else 1) * rounds,
-                            completed_seat_evaluations=(96 if swept else 2) * rounds,
-                            turn_distinct_boards=48,
-                            turn_board_counts=board_counts)))
-        data.append(dict(phase=f'concurrent{threads}', threads=threads, workers=workers,
-                         records=records, workers_stopped=True, error=None))
+                        arm=arm, wall_seconds=59.5 if searched else .02,
+                        immutable_actual_commit_verified=True,
+                        cpu_affinity=list(range(worker * 12, (worker + 1) * 12)),
+                        deployed_search_mixture=mixture, probabilities=probs,
+                        frozen_blueprint_probabilities=prior,
+                        branch_certificate=dict(support_passed=True, stability_passed=True),
+                        diagnostics=d, solver_diagnostics=dict(completed_full_sweeps=rounds,
+                            completed_card_evaluations=48 * rounds, completed_seat_evaluations=96 * rounds,
+                            turn_distinct_boards=48, turn_board_counts={str(c): rounds for c in cards})))
+        data.append(dict(phase=phase, threads=12, workers=2, records=records,
+            workers_stopped=True, rollout_cleanup_verified=True, error=None))
     return data
 
 
-def test_qualified_three_matches_selected_without_poker_score():
+def test_fixed_two_match_layout_requires_flop_deployment_and_equal_work_late_parity():
     result = preflight.assess_measurements(measurements())
     assert result['status'] == 'PASS' and result['admission_gate_passed']
-    assert result['selected_layout'] == dict(workers=3, threads=8)
-    assert all(r['eight_over_twelve'] == 1 for positions in result['resource_comparisons'].values()
-               for r in positions.values())
-
-
-def test_reduced_useful_work_selects_two_matches():
-    result = preflight.assess_measurements(measurements(.8))
-    assert result['status'] == 'PASS'
     assert result['selected_layout'] == dict(workers=2, threads=12)
-    assert result['layout_assessments']['concurrent8']['insufficient']
+    assert result['accepted_fixed_flops_by_worker'] == {'0': 3, '1': 3}
+    assert all(row['max_action_difference'] == 0 for row in result['late_parity'])
+    assert result['performance_gate'] is False
 
 
-def test_one_bad_position_cannot_hide_in_aggregate_throughput():
+def test_clean_flop_fallback_can_qualify_if_another_fixed_case_deploys():
     data = measurements()
-    for r in data[1]['records']:
-        if r['position'] == 'river' and r['arm'] == 'sampled':
-            r['diagnostics']['late_completed_iterations'] //= 2
-            rounds = r['diagnostics']['late_completed_iterations']
-            r['deployed_search_mixture'] = rounds / (rounds + 64.)
-    assert preflight.assess_measurements(data)['selected_layout'] == dict(workers=2, threads=12)
+    row = data[0]['records'][0]
+    row['diagnostics'].update(searched_decisions=0, flop_searched_decisions=0, flop_fallback_decisions=1)
+    row['deployed_search_mixture'] = 0.
+    assert preflight.assess_measurements(data)['status'] == 'PASS'
 
 
-def test_clean_eight_thread_fallback_uses_twelve_thread_baseline():
+def test_equal_work_river_can_correctly_fall_back_identically():
+    # The actual P368 river fixture fails the common equilibrium certificate
+    # at 64 rounds. This must not reject identical late-street implementations.
     data = measurements()
-    r = data[1]['records'][0]
-    r['diagnostics']['searched_decisions'] = 0
-    r['deployed_search_mixture'] = 0.
+    for row in data[1]['records']:
+        if row['street'] == 3:
+            row['diagnostics'].update(searched_decisions=0, river_rejected_certificate=1)
+            row['deployed_search_mixture'] = 0.
+            row['probabilities'] = row['frozen_blueprint_probabilities'].copy()
     result = preflight.assess_measurements(data)
-    assert result['status'] == 'PASS' and result['selected_layout']['threads'] == 12
+    assert result['status'] == 'PASS'
+    assert any(not row['both_deployed_search'] for row in result['late_parity'])
+    # Matching displayed rows alone must not hide a different admission path.
+    data[1]['records'][2]['diagnostics']['searched_decisions'] = 1
+    assert preflight.assess_measurements(data)['status'] == 'FAIL'
 
 
 @pytest.mark.parametrize('kind', ['missing', 'duplicate', 'phase', 'threads', 'overlap', 'alive',
-    'deadline', 'nan', 'commit', 'base_fallback', 'mixture', 'partial_sweep', 'counter', 'nonfinite'])
-def test_invalid_evidence_fails_closed_instead_of_silently_choosing_a_layout(kind):
+    'descendants', 'deadline', 'nan', 'commit', 'late_fallback', 'mixture', 'partial_sweep',
+    'counter', 'nonfinite', 'control_flop', 'control_policy', 'support', 'ess', 'stability',
+    'certificate', 'pending', 'childwork', 'all_fallback', 'parity', 'parity_work'])
+def test_invalid_evidence_fails_closed(kind):
     data = measurements()
-    r = data[1]['records'][0]
+    flop = data[0]['records'][0]
+    control = data[0]['records'][1]
+    late = next(row for row in data[0]['records'] if row['street'] == 2)
     if kind == 'missing': data[0]['records'].pop()
-    elif kind == 'duplicate': data[1]['records'][-1] = deepcopy(r)
+    elif kind == 'duplicate': data[0]['records'][-1] = deepcopy(flop)
     elif kind == 'phase': data[1]['phase'] = 'unknown'
-    elif kind == 'threads': data[1]['threads'] = 12
+    elif kind == 'threads': data[0]['threads'] = 8
     elif kind == 'overlap':
-        for row in data[1]['records']: row['cpu_affinity'] = list(range(8))
-    elif kind == 'alive': data[1]['workers_stopped'] = False
-    elif kind == 'deadline': r['wall_seconds'] = 60.251
-    elif kind == 'nan': r['wall_seconds'] = float('nan')
-    elif kind == 'commit': r['immutable_actual_commit_verified'] = False
-    elif kind == 'base_fallback': data[0]['records'][0]['diagnostics']['searched_decisions'] = 0
-    elif kind == 'mixture': r['deployed_search_mixture'] = .1
-    elif kind == 'partial_sweep': r['solver_diagnostics']['completed_card_evaluations'] -= 1
-    elif kind == 'counter': r['diagnostics']['late_completed_iterations'] = 100
-    else: r['diagnostics']['late_stop_nonfinite_update'] = 1
+        for row in data[0]['records']: row['cpu_affinity'] = list(range(12))
+    elif kind == 'alive': data[0]['workers_stopped'] = False
+    elif kind == 'descendants': data[0]['rollout_cleanup_verified'] = False
+    elif kind == 'deadline': flop['wall_seconds'] = 60.251
+    elif kind == 'nan': flop['wall_seconds'] = float('nan')
+    elif kind == 'commit': flop['immutable_actual_commit_verified'] = False
+    elif kind == 'late_fallback': late['diagnostics']['searched_decisions'] = 0
+    elif kind == 'mixture': late['deployed_search_mixture'] = .1
+    elif kind == 'partial_sweep': late['solver_diagnostics']['completed_card_evaluations'] -= 1
+    elif kind == 'counter': late['diagnostics']['late_completed_iterations'] = 100
+    elif kind == 'nonfinite': late['diagnostics']['late_stop_nonfinite_update'] = 1
+    elif kind == 'control_flop': control['diagnostics']['searched_decisions'] = 1
+    elif kind == 'control_policy': control['probabilities'] = {1: .4, 3: .6}
+    elif kind == 'support': flop['diagnostics']['flop_branch_coverage_min_sum'] = .01
+    elif kind == 'ess': flop['diagnostics']['flop_actual_bucket_ess'] = 1.
+    elif kind == 'stability': flop['diagnostics']['flop_stability_tv_max_sum'] = 1.
+    elif kind == 'certificate': flop['branch_certificate']['support_passed'] = False
+    elif kind == 'pending': flop['diagnostics']['flop_backend_pending_minibatch'] = 1
+    elif kind == 'childwork':
+        for row in data[0]['records']: row['diagnostics']['flop_rollout_worker_cpu_seconds'] = 0.
+    elif kind == 'all_fallback':
+        for row in data[0]['records']:
+            if row['street'] == 1 and row['arm'] == 'balanced_flop':
+                row['diagnostics'].update(searched_decisions=0, flop_searched_decisions=0, flop_fallback_decisions=1)
+                row['deployed_search_mixture'] = 0.
+    elif kind == 'parity': data[1]['records'][0]['probabilities'] = {1: .61, 3: .39}
+    elif kind == 'parity_work': data[1]['records'][0]['diagnostics']['late_completed_iterations'] -= 1
     result = preflight.assess_measurements(data)
     assert result['status'] == 'FAIL'
     assert not result['admission_gate_passed'] and result['selected_layout'] is None
 
 
-def test_measured_layout_choice_never_reads_winnings():
+def test_qualification_never_uses_winnings_or_a_historical_throughput_threshold():
     data = measurements()
     baseline = preflight.assess_measurements(data)
-    for layout in data:
-        for row in layout['records']:
-            row['bb100'] = -100000 if row['arm'] == 'combined' else 100000
+    for phase in data:
+        for row in phase['records']:
+            row['bb100'] = -100000 if row['arm'] == 'balanced_flop' else 100000
+            row['historical_throughput_ratio'] = .01
     assert preflight.assess_measurements(data) == baseline
-
-
-@pytest.mark.parametrize('kind', ['sweeps', 'cards', 'seats', 'coverage'])
-def test_sampled_counter_corruption_cannot_qualify(kind):
-    data = measurements()
-    row = next(r for r in data[0]['records'] if r['arm'] == 'sampled' and r['street'] == 2)
-    counters = row['solver_diagnostics']
-    if kind == 'sweeps':
-        counters['completed_full_sweeps'] = row['diagnostics']['late_completed_iterations']
-    elif kind == 'cards':
-        counters['completed_card_evaluations'] *= 48
-    elif kind == 'seats':
-        counters['completed_seat_evaluations'] -= 1
-    else:
-        counters['turn_board_counts'][next(iter(counters['turn_board_counts']))] = 0
-    result = preflight.assess_measurements(data)
-    assert result['status'] == 'FAIL' and not result['admission_gate_passed']
 
 
 def test_fixed_positions_are_blocker_valid_and_reproducible():
@@ -138,43 +146,24 @@ def test_preflight_budget_is_bounded_before_reading_checkpoint(tmp_path, budget)
         preflight.run_preflight(tmp_path/'missing', tmp_path/'out', max_seconds=budget)
 
 
-@pytest.mark.parametrize('verified', [True, False])
-def test_orchestration_verifies_numerics_before_resource_selection(tmp_path, monkeypatch, verified):
+@pytest.mark.parametrize('fault', [None, 'backend', 'adapter', 'cleanup'])
+def test_orchestration_verifies_numerics_and_adapters_before_fixed_layout(tmp_path, monkeypatch, fault):
     checkpoint = tmp_path/'checkpoint'
     checkpoint.write_bytes(b'fixture identity')
     monkeypatch.setattr(preflight, 'allocate_cpu_sets', lambda workers, threads:
         [list(range(i*threads, (i+1)*threads)) for i in range(workers)])
-    monkeypatch.setattr(preflight, '_verify_backends', lambda *args: dict(workers_stopped=True,
-        backends={arm: dict(verification=dict(status='VERIFIED' if verified else 'FAILED'))
-                  for arm in preflight.ARMS}))
-    monkeypatch.setattr(preflight, 'default_configurations', lambda threads: {'threads': threads})
+    monkeypatch.setattr(preflight, '_verify_backends', lambda *args: dict(workers_stopped=fault != 'cleanup',
+        backends={arm: dict(verification=dict(status='FAILED' if fault == 'backend' else 'VERIFIED'))
+                  for arm in ('combined', 'flop')},
+        adapter_validation=dict(status='FAILED' if fault == 'adapter' else 'VERIFIED', workers_stopped=True)))
     seen = []
     def measure(*args, **kwargs):
         seen.append(kwargs)
         return next(m for m in measurements() if m['phase'] == kwargs['phase'])
     monkeypatch.setattr(preflight, '_measure', measure)
     report = preflight.run_preflight(checkpoint, tmp_path/'out')
-    assert report['status'] == ('PASS' if verified else 'FAIL')
-    assert [v['workers'] for v in seen] == ([2, 3] if verified else [])
-    assert report['workers_stopped']
+    assert report['status'] == ('PASS' if fault is None else 'FAIL')
+    assert [v['workers'] for v in seen] == ([2, 2] if fault is None else [])
     assert (tmp_path/'out'/'engineering_preflight.json').exists()
-    if verified:
-        assert report['configurations'] == {'threads': 8}
-
-
-def test_resource_worker_records_clean_fallback_and_finishes_all_fixed_cases(monkeypatch):
-    from hunl_escher import combined_affinity
-    monkeypatch.setattr(combined_affinity, 'apply_cpu_set', lambda cpus: cpus)
-    monkeypatch.setattr(preflight, '_initialize', lambda *args: (None, None))
-    record = measurements()[1]['records'][0]
-    record['diagnostics']['searched_decisions'] = 0
-    record['deployed_search_mixture'] = 0.
-    calls, events = [], []
-    def decide(*args, **kwargs):
-        calls.append(kwargs)
-        return deepcopy(record)
-    monkeypatch.setattr(preflight, '_decision_record', decide)
-    preflight._position_worker('checkpoint', {}, preflight.POSITIONS, list(range(8)), 0, 'concurrent8',
-        SimpleNamespace(wait=lambda **kwargs: None), SimpleNamespace(put=events.append), time.monotonic()+1000)
-    assert len(calls) == len(preflight.POSITIONS)*len(preflight.ARMS)
-    assert events[-1][1] == 'done'
+    if fault is None:
+        assert report['configurations'] == preflight.default_configurations(threads=12)

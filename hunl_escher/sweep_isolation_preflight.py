@@ -1,9 +1,9 @@
-"""Qualify matched sampled/swept resident agents before twelve hours of play.
+"""Qualify balanced-flop versus combined search on the fixed two-match layout.
 
-Run two fully occupied 24-vCPU layouts on identical fixed P368 positions.
-Choose three eight-thread matches only if every position/arm retains at least
-90% of the complete update rate of two twelve-thread matches. Otherwise use
-the qualified twelve-thread layout. This is resource selection, not poker play.
+Both arms use the same full-river-sweep late solver. Fixed engineering
+positions check branch admission, immutable commitments, equal-work late
+parity, inclusive deadlines and descendant shutdown before scored play.
+These are not pilot hands and no poker outcome controls admission.
 """
 from __future__ import annotations
 
@@ -12,28 +12,31 @@ import math
 import multiprocessing as mp
 import os
 from pathlib import Path
+import signal
 import time
 
 import numpy as np
 
+from .balanced_flop_preflight import (
+    _measure, FLOP_POSITIONS as _FLOP_POSITIONS, verify_adapters)
+from .balanced_flop_evaluate import _live_group_members
 from .combined_affinity import allocate_cpu_sets
-from .flop_search_preflight import _measure
 from .river_sweep_preflight import fixed_position
 from .search_evaluate import _write_json
 from .sweep_isolation_evaluate import (ARMS, DEFAULT_SEED, _initialize,
     _process_peak_bytes, decision_guard, default_configurations, search_factory)
 
-PREFLIGHT_REVISION = 1
+PREFLIGHT_REVISION = 2
 PREFLIGHT_SEED = 2026122301
 MAX_PREFLIGHT_SECONDS = 2700.
 MEASUREMENT_SLOP_SECONDS = .25
 MINIMUM_COMPLETE_SWEEPS = 64
-MINIMUM_RATE_RETENTION = .90
+LATE_PARITY_ITERATIONS = 64
 
 
 def _fixed_specs():
     rng = np.random.default_rng(PREFLIGHT_SEED)
-    specs = []
+    specs = [dict(spec, private_cards=(48, 49, 0, 1)) for spec in _FLOP_POSITIONS]
     for name, street, board in (
         ("turn_unpaired", 2, (4, 21, 38, 47, 9)),
         ("turn_connected", 2, (20, 25, 30, 35, 44)),
@@ -46,6 +49,7 @@ def _fixed_specs():
 
 
 POSITIONS = _fixed_specs()
+LATE_POSITIONS = (POSITIONS[3], POSITIONS[-1])
 
 
 def _decision_record(game, blueprint, configurations, spec, *, worker_id, phase, arm):
@@ -84,7 +88,7 @@ def _decision_record(game, blueprint, configurations, spec, *, worker_id, phase,
             raise ValueError("Observing committed action likelihood changed the committed strategy")
         diagnostic = policy.diagnostics()
         mixture = (getattr(policy, "last_turn_deployed_mixture", 0.) if arm in ARMS and view.street == 2
-                   else diagnostic.get("late_mixture_sum", 0.))
+                   else diagnostic.get("flop_mixture_sum" if view.street == 1 else "late_mixture_sum", 0.))
         learned = ({action: (value - (1 - mixture) * prior.get(action, 0.)) / mixture
                     for action, value in probabilities.items()} if mixture > 0 else None)
         return dict(position=spec["name"], street=spec["street"], arm=arm,
@@ -97,6 +101,7 @@ def _decision_record(game, blueprint, configurations, spec, *, worker_id, phase,
             admitted_search_mixture=(getattr(policy, "last_turn_mixture", 0.)
                 if arm in ARMS and view.street == 2 else mixture),
             immutable_actual_commit_verified=True, all_hand_commit_available=committed is not None,
+            branch_certificate=deepcopy(getattr(policy, "last_flop_certificate", None)),
             process_peak_rss_bytes=_process_peak_bytes())
     finally:
         policy.close()
@@ -105,82 +110,147 @@ def _decision_record(game, blueprint, configurations, spec, *, worker_id, phase,
 
 def _position_worker(checkpoint, configurations, specs, cpus, worker_id, phase,
                      barrier, messages, deadline):
+    cleanup = False
     try:
+        os.setsid()
+        configurations = deepcopy(configurations)
+        for value in configurations.values():
+            value["seed"] = PREFLIGHT_SEED
         from .combined_affinity import apply_cpu_set
+        from .balanced_flop_rollouts import get_worker_pool
         apply_cpu_set(cpus)
         game, blueprint = _initialize(checkpoint, configurations)
+        pool = get_worker_pool(configurations["balanced_flop"]["parallel_rollout_workers"],
+            action_menu=game.action_menu, deadline=deadline,
+            feature_encoder_metadata=blueprint.feature_encoder.metadata())
+        messages.put((worker_id, "children", list(pool.worker_pids)))
         barrier.wait(timeout=max(.01, min(120., deadline - time.monotonic())))
         for spec in specs:
             for arm in ARMS:
                 if time.monotonic() + 75 >= deadline:
                     raise TimeoutError("Insufficient preflight budget for a complete guarded decision")
+                config = deepcopy(configurations)
+                if phase == "late_parity":
+                    for value in config.values():
+                        value["late_iterations"] = LATE_PARITY_ITERATIONS
                 messages.put((worker_id, "active", dict(position=spec["name"], arm=arm,
                     hard_deadline=time.monotonic() + 75.)))
-                record = _decision_record(game, blueprint, configurations, spec,
+                record = _decision_record(game, blueprint, config, spec,
                     worker_id=worker_id, phase=phase, arm=arm)
                 record["cpu_affinity"] = list(cpus)
                 messages.put((worker_id, "record", record))
-                # Keep paired resource measurements synchronized, including
-                # a clean fallback; assess coverage after all cases exist.
                 barrier.wait(timeout=max(.01, min(120., deadline - time.monotonic())))
-        messages.put((worker_id, "done", None))
     except BaseException as exc:
         messages.put((worker_id, "error", f"{type(exc).__name__}: {exc}"))
+    finally:
+        try:
+            from .balanced_flop_rollouts import shutdown_worker_pools
+            cleanup = shutdown_worker_pools() is True
+        except BaseException as exc:
+            messages.put((worker_id, "error", f"Rollout shutdown failed: {exc}"))
+        messages.put((worker_id, "done", dict(rollout_workers_stopped=cleanup)))
 
 
-def _assess_layout(measurement, workers, threads):
-    unsafe, insufficient = [], []
+def _assess_flop(record, config):
+    failures = []
+    d = record["diagnostics"]
+    if record["arm"] == "combined":
+        if d.get("searched_decisions", 0) or record["deployed_search_mixture"] != 0:
+            failures.append("control unexpectedly searched on the flop")
+        prior, actual = record.get("frozen_blueprint_probabilities", {}), record.get("probabilities", {})
+        if not actual or any(abs(actual.get(a, 0.) - prior.get(a, 0.)) > 1e-8 for a in set(actual) | set(prior)):
+            failures.append("control flop action differs from P368")
+        return failures
+    accepted = d.get("flop_searched_decisions", 0)
+    if accepted + d.get("flop_fallback_decisions", 0) != 1:
+        failures.append("flop decision disposition missing")
+    if d.get("flop_backend_pending_minibatch", 0):
+        failures.append("incomplete flop update remained pending")
+    if accepted:
+        for key, minimum in (
+            ("flop_actual_bucket_updates", config["early_min_updates"]),
+            ("flop_completed_batches", config["early_min_updates"]),
+            ("flop_branch_coverage_min_sum", config["flop_branch_min_coverage"]),
+            ("flop_actual_bucket_ess", config["flop_branch_min_ess"]),
+            ("flop_stability_checks", config["flop_stability_window"] + 1),
+        ):
+            value = d.get(key, math.nan)
+            if not math.isfinite(value) or value < minimum:
+                failures.append(key + " below acceptance threshold")
+        certificate = record.get("branch_certificate") or {}
+        if certificate.get("support_passed") is not True or certificate.get("stability_passed") is not True:
+            failures.append("branch admission certificate did not pass")
+        tv = d.get("flop_stability_tv_max_sum", math.inf)
+        if not math.isfinite(tv) or tv > config["flop_stability_tolerance"]:
+            failures.append("flop strategy did not stabilize")
+        if record["deployed_search_mixture"] <= 0:
+            failures.append("accepted flop policy was not deployed")
+    elif record["deployed_search_mixture"] != 0:
+        # A certificate may fail, but a clean fallback must deploy P368.
+        failures.append("rejected flop policy has nonzero deployed weight")
+    return failures
+
+
+def _assess_layout(measurement, specs, config):
+    failures = []
     records = measurement.get("records", [])
     label = measurement.get("phase", "unknown")
-    if measurement.get("workers") != workers or measurement.get("threads") != threads:
-        unsafe.append(label + ": wrong layout")
+    if measurement.get("workers") != 2 or measurement.get("threads") != 12:
+        failures.append(label + ": wrong layout")
     if measurement.get("error"):
-        unsafe.append(str(measurement["error"]))
-    if measurement.get("workers_stopped") is not True:
-        unsafe.append(label + ": worker shutdown unverified")
-    expected = {(w, s["name"], arm) for w in range(workers) for s in POSITIONS for arm in ARMS}
+        failures.append(str(measurement["error"]))
+    if measurement.get("workers_stopped") is not True or measurement.get("rollout_cleanup_verified") is not True:
+        failures.append(label + ": match/rollout worker shutdown unverified")
+    expected = {(w, s["name"], arm) for w in range(2) for s in specs for arm in ARMS}
     actual = [(r.get("worker_id"), r.get("position"), r.get("arm")) for r in records]
     if set(actual) != expected or len(actual) != len(expected):
-        unsafe.append(label + ": incomplete or duplicate measurement cases")
-    specs = {s["name"]: s for s in POSITIONS}
+        failures.append(label + ": incomplete or duplicate measurement cases")
+    by_name = {s["name"]: s for s in specs}
     affinities = {}
     for r in records:
         name = label + "/" + str(r.get("position")) + "/" + str(r.get("arm"))
-        spec = specs.get(r.get("position"))
+        spec = by_name.get(r.get("position"))
         if spec is None or spec["street"] != r.get("street"):
-            unsafe.append(name + ": invalid position")
+            failures.append(name + ": invalid position")
             continue
         allocation = r.get("cpu_affinity", [])
-        if len(allocation) != threads or len(set(allocation)) != threads:
-            unsafe.append(name + ": incorrect affinity")
+        if len(allocation) != 12 or len(set(allocation)) != 12:
+            failures.append(name + ": incorrect affinity")
         previous = affinities.setdefault(r["worker_id"], set(allocation))
         if previous != set(allocation):
-            unsafe.append(name + ": changed affinity")
+            failures.append(name + ": changed affinity")
         wall = r.get("wall_seconds", float("nan"))
         if not math.isfinite(wall) or not 0 < wall <= 60. + MEASUREMENT_SLOP_SECONDS:
-            unsafe.append(name + ": invalid or over-budget latency")
+            failures.append(name + ": invalid or over-budget latency")
         if not r.get("immutable_actual_commit_verified"):
-            unsafe.append(name + ": played policy and immutable range commitment differ")
+            failures.append(name + ": played policy and immutable range commitment differ")
         d = r.get("diagnostics", {})
         if d.get("stop_finalization_time_limit", 0):
-            insufficient.append(name + ": finalization lost a candidate")
+            failures.append(name + ": finalization lost a candidate")
         if d.get("late_stop_nonfinite_update", 0) or d.get("late_rejected_nonfinite", 0):
-            unsafe.append(name + ": nonfinite solver state")
+            failures.append(name + ": nonfinite solver state")
         mixture = r.get("deployed_search_mixture", 0.)
         if not math.isfinite(mixture) or not 0 <= mixture <= 1:
-            unsafe.append(name + ": invalid policy mixture")
-        if d.get("searched_decisions", 0) != 1 or mixture <= 0:
-            insufficient.append(name + ": search not deployed")
+            failures.append(name + ": invalid policy mixture")
+        if r["street"] == 1:
+            failures.extend(name + ": " + reason for reason in _assess_flop(r, config))
+            continue
+        # A small equal-work parity fixture can correctly fail the common
+        # river certificate. Production separately requires real deployment;
+        # here both policies must complete the same work and agree on fallback.
+        if label != "late_parity" and (d.get("searched_decisions", 0) != 1 or mixture <= 0):
+            failures.append(name + ": late search not deployed")
         rounds = d.get("late_completed_iterations", 0)
         if not isinstance(rounds, (int, float)) or not math.isfinite(rounds) or rounds <= 0:
-            insufficient.append(name + ": no complete learning rounds")
-        if r["street"] == 2 and r["arm"] == "sweep":
+            failures.append(name + ": no complete learning rounds")
+            continue
+        if r["street"] == 2:
             solver = r.get("solver_diagnostics", {})
             sweeps = solver.get("completed_full_sweeps", 0)
             if type(sweeps) is not int or sweeps < MINIMUM_COMPLETE_SWEEPS:
-                insufficient.append(name + ": fewer than 64 complete sweeps")
+                failures.append(name + ": fewer than 64 complete sweeps")
             if sweeps != rounds:
-                unsafe.append(name + ": contradictory sweep/iteration counters")
+                failures.append(name + ": contradictory sweep/iteration counters")
             expected_cards = {str(c) for c in range(52) if c not in spec["board"][:4]}
             counts = solver.get("turn_board_counts", {})
             if ({str(c) for c in counts} != expected_cards
@@ -188,87 +258,81 @@ def _assess_layout(measurement, workers, threads):
                     or any(type(v) is not int or v != sweeps for v in counts.values())
                     or solver.get("completed_card_evaluations", 0) != 48 * sweeps
                     or solver.get("completed_seat_evaluations", 0) != 96 * sweeps):
-                unsafe.append(name + ": incomplete sweep was counted as learning")
-        if r["street"] == 2 and r["arm"] == "sampled":
-            solver = r.get("solver_diagnostics", {})
-            counts = solver.get("turn_board_counts", {})
-            expected_cards = {str(c) for c in range(52) if c not in spec["board"][:4]}
-            if (rounds < 64 or {str(c) for c in counts} != expected_cards
-                    or any(type(v) is not int or v < 4 for v in counts.values())):
-                insufficient.append(name + ": sampled coverage/admission not satisfied")
-            if (sum(counts.values()) != rounds
-                    or solver.get("completed_card_evaluations") != rounds
-                    or solver.get("completed_seat_evaluations") != 2 * rounds
-                    or solver.get("completed_full_sweeps") != 0):
-                unsafe.append(name + ": sampled card counters do not match committed rounds")
+                failures.append(name + ": incomplete sweep was counted as learning")
         if mixture > 0 and abs(mixture - rounds / (rounds + 64.)) > 1e-10:
-            unsafe.append(name + ": mixture does not count complete CFR rounds")
+            failures.append(name + ": mixture does not count complete CFR rounds")
     allocations = list(affinities.values())
     if any(a & b for i, a in enumerate(allocations) for b in allocations[i+1:]):
-        unsafe.append(label + ": overlapping CPU allocations")
-    return dict(unsafe=unsafe, insufficient=insufficient,
-                qualified=not unsafe and not insufficient)
+        failures.append(label + ": overlapping CPU allocations")
+    return failures
 
 
-def assess_measurements(measurements):
+def assess_measurements(measurements, configurations=None):
+    config = (default_configurations() if configurations is None else configurations)["balanced_flop"]
     layouts = {m.get("phase"): m for m in measurements}
-    if len(layouts) != 2 or set(layouts) != {"concurrent12", "concurrent8"} or len(measurements) != 2:
+    if set(layouts) != {"production", "late_parity"} or len(measurements) != 2:
         return dict(status="FAIL", admission_gate_passed=False, selected_layout=None,
-                    failures=["Exactly the two declared simultaneous-load layouts are required"])
-    baseline = _assess_layout(layouts["concurrent12"], 2, 12)
-    preferred = _assess_layout(layouts["concurrent8"], 3, 8)
-    ratios = {}
-    for arm in ARMS:
-        ratios[arm] = {}
-        for spec in POSITIONS:
-            rates = {}
-            for name, measurement in layouts.items():
-                rows = [r for r in measurement.get("records", [])
-                        if r.get("arm") == arm and r.get("position") == spec["name"]]
-                rates[name] = float(np.mean([r["diagnostics"].get("late_completed_iterations", 0)
-                    / max(r["wall_seconds"], 1e-9) for r in rows])) if rows else 0.
-            old, new = rates["concurrent12"], rates["concurrent8"]
-            ratio = new / old if old > 0 else None
-            ratios[arm][spec["name"]] = dict(rates=rates, eight_over_twelve=ratio)
-            if ratio is None or not math.isfinite(ratio) or ratio < MINIMUM_RATE_RETENTION:
-                preferred["insufficient"].append(arm + "/" + spec["name"] + ": update retention below 90%")
-    # A numerical/commitment failure in either layout fails the experiment.
-    # Only clean loss of work rate/coverage permits the declared 2x12 fallback.
-    failures = baseline["unsafe"] + baseline["insufficient"] + preferred["unsafe"]
-    selected = None if failures else (dict(workers=2, threads=12) if preferred["insufficient"]
-                                     else dict(workers=3, threads=8))
+                    failures=["Both production and equal-work late-parity measurements are required"])
+    failures = _assess_layout(layouts["production"], POSITIONS, config)
+    failures.extend(_assess_layout(layouts["late_parity"], LATE_POSITIONS, config))
+    accepted, parity = {}, []
+    for worker in range(2):
+        flops = [r for r in layouts["production"]["records"]
+                 if r["worker_id"] == worker and r["street"] == 1 and r["arm"] == "balanced_flop"]
+        accepted[str(worker)] = sum(r["diagnostics"].get("flop_searched_decisions", 0) for r in flops)
+        if accepted[str(worker)] < 1:
+            failures.append(f"worker{worker}: all fixed flop positions fell back")
+        if not any(r["diagnostics"].get("flop_rollout_peak_active_workers", 0) >= 2
+                and r["diagnostics"].get("flop_rollout_worker_tasks", 0) >= 2
+                and r["diagnostics"].get("flop_rollout_worker_cpu_seconds", 0.) > 0 for r in flops):
+            failures.append(f"worker{worker}: genuine child-process rollout work unverified")
+        for spec in LATE_POSITIONS:
+            rows = [r for r in layouts["late_parity"]["records"]
+                    if r["worker_id"] == worker and r["position"] == spec["name"]]
+            arms = {r["arm"]: r for r in rows}
+            if len(rows) != 2 or set(arms) != set(ARMS):
+                continue  # incomplete measurement already rejected
+            if any(r["diagnostics"].get("late_completed_iterations") != LATE_PARITY_ITERATIONS for r in rows):
+                failures.append(f"worker{worker}/{spec['name']}: fixed parity work did not finish")
+            if (len({r["diagnostics"].get("searched_decisions", 0) for r in rows}) != 1
+                    or abs(rows[0]["deployed_search_mixture"] - rows[1]["deployed_search_mixture"]) > 1e-10):
+                failures.append(f"worker{worker}/{spec['name']}: late admission/fallback differs")
+            left, right = (arms[arm]["probabilities"] for arm in ARMS)
+            difference = max((abs(left.get(a, 0.) - right.get(a, 0.)) for a in set(left) | set(right)), default=math.inf)
+            parity.append(dict(worker_id=worker, position=spec["name"], max_action_difference=difference,
+                both_deployed_search=all(r["diagnostics"].get("searched_decisions", 0) == 1 for r in rows)))
+            if not math.isfinite(difference) or difference > 1e-10:
+                failures.append(f"worker{worker}/{spec['name']}: unchanged late-street policies differ")
     return dict(status="FAIL" if failures else "PASS", admission_gate_passed=not failures,
-        selected_layout=selected, failures=failures, layout_assessments=dict(
-            concurrent12=baseline, concurrent8=preferred), resource_comparisons=ratios,
-        minimum_rate_retention=MINIMUM_RATE_RETENTION,
-        selection_rationale=("Unsafe or unqualified baseline; no scoring" if failures else
-            "Three eight-thread matches retain at least 90% of useful work in every fixed case" if selected["workers"] == 3 else
-            "Use the qualified two-match twelve-thread layout; eight-thread coverage or retention is insufficient"),
-        interpretation="Fixed-position engineering selection only, not a convergence or playing-strength guarantee.")
+        selected_layout=None if failures else dict(workers=2, threads=12), failures=failures,
+        accepted_fixed_flops_by_worker=accepted, late_parity=parity,
+        late_parity_iterations=LATE_PARITY_ITERATIONS, performance_gate=False,
+        interpretation="Correctness/deployment checks, not a convergence or playing-strength guarantee.")
 
 
-def _backend_worker(connection, cpus):
+def _backend_worker(connection, checkpoint, configurations, cpus, deadline):
     try:
+        os.setsid()
         from .combined_affinity import apply_cpu_set
         apply_cpu_set(cpus)
-        from . import combined_range_search as backend
-        report = {
-            "sampled": dict(metadata=backend.warmup_compiled(batch_size=1),
-                            verification=backend.verify_sampled_backend()),
-            "sweep": dict(metadata=backend.warmup_compiled(),
-                          verification=backend.verify_backend()),
-        }
-        connection.send(dict(backends=report))
+        from . import combined_range_search, flop_solver
+        report = {}
+        for name, backend in (("combined", combined_range_search), ("flop", flop_solver)):
+            report[name] = dict(metadata=backend.warmup_compiled(), verification=backend.verify_backend())
+        connection.send(dict(backends=report,
+            adapter_validation=verify_adapters(checkpoint, configurations, deadline=deadline)))
     except BaseException as exc:
         connection.send(dict(error=f"{type(exc).__name__}: {exc}"))
     finally:
+        from .balanced_flop_rollouts import shutdown_worker_pools
+        shutdown_worker_pools()
         connection.close()
 
 
-def _verify_backends(cpus, deadline):
+def _verify_backends(checkpoint, configurations, cpus, deadline):
     context = mp.get_context("spawn")
     receive, send = context.Pipe(duplex=False)
-    process = context.Process(target=_backend_worker, args=(send, cpus[:12]))
+    process = context.Process(target=_backend_worker, args=(send, str(checkpoint), configurations, cpus[:12], deadline))
     result = {}
     names = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
     old = {name: os.environ.get(name) for name in names}
@@ -293,10 +357,18 @@ def _verify_backends(cpus, deadline):
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=2)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             if process.is_alive():
                 process.kill()
                 process.join(timeout=2)
-        result["workers_stopped"] = process.pid is None or not process.is_alive()
+            stop_deadline = time.monotonic() + 2.
+            while _live_group_members({process.pid}) and time.monotonic() < stop_deadline:
+                time.sleep(.01)
+        result["workers_stopped"] = (process.pid is None or
+            (not process.is_alive() and not _live_group_members({process.pid})))
         receive.close()
         send.close()
         for name, value in old.items():
@@ -312,46 +384,47 @@ def run_preflight(checkpoint, output, *, max_seconds=MAX_PREFLIGHT_SECONDS):
     if not math.isfinite(max_seconds) or not 0 < max_seconds <= MAX_PREFLIGHT_SECONDS:
         raise ValueError("Preflight budget must be positive and at most 2700 seconds")
     started = time.monotonic()
-    deadline = started + max_seconds - 10.  # shutdown and report publication reserve
+    deadline = started + max_seconds - 10.
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     target = output / "engineering_preflight.json"
     if target.exists():
         raise FileExistsError("Preflight exists; no automatic rerun")
+    config = default_configurations(threads=12)
     report = dict(status="FAIL", admission_gate_passed=False, revision=PREFLIGHT_REVISION,
         workers_stopped=True, checkpoint_sha256=sha256_file(checkpoint),
         seed=PREFLIGHT_SEED, scoring_seed=DEFAULT_SEED, positions=list(POSITIONS),
         maximum_seconds=max_seconds, measurements=[], fixed_positions_are_not_pilot_hands=True,
-        score_dependent_gate=False, decision_seconds=60., minimum_complete_sweeps=64, common_minimum_turn_rounds=64,
-        minimum_rate_retention=MINIMUM_RATE_RETENTION, selected_layout=None,
+        score_dependent_gate=False, performance_gate=False, decision_seconds=60.,
+        minimum_complete_sweeps=64, common_minimum_turn_rounds=64, selected_layout=None,
         measurement_tolerance_seconds=MEASUREMENT_SLOP_SECONDS,
-        measurement_tolerance_scope="Scheduler/measurement tolerance only; all policies have a strict 60-second deadline.")
+        measurement_tolerance_scope="Scheduler/measurement tolerance only; policies have strict 60-second deadlines.")
     try:
-        allocations = {threads: allocate_cpu_sets(workers, threads)
-                       for workers, threads in ((2, 12), (3, 8))}
+        allocations = allocate_cpu_sets(2, 12)
+        cpus = [cpu for group in allocations for cpu in group]
         report["cpu_allocations"] = allocations
-        backend = _verify_backends([cpu for group in allocations[12] for cpu in group], deadline)
+        backend = _verify_backends(checkpoint, config, cpus, deadline)
         report["backend_verification"] = backend
         report["workers_stopped"] &= backend.get("workers_stopped") is True
         if backend.get("error") or not report["workers_stopped"]:
             raise RuntimeError(backend.get("error", "Backend workers did not stop"))
-        if any(backend.get("backends", {}).get(name, {}).get("verification", {}).get("status") != "VERIFIED"
-               for name in ARMS):
-            raise RuntimeError("Numerical reference verification failed")
+        if (any(backend.get("backends", {}).get(name, {}).get("verification", {}).get("status") != "VERIFIED"
+                for name in ("combined", "flop"))
+                or backend.get("adapter_validation", {}).get("status") != "VERIFIED"
+                or backend.get("adapter_validation", {}).get("workers_stopped") is not True):
+            raise RuntimeError("Numerical or continuation adapter verification failed")
         _write_json(output / "backend_verification.json", dict(status="VERIFIED", **backend))
-        for workers, threads in ((2, 12), (3, 8)):
-            config = default_configurations(threads=threads)
-            measurement = _measure(checkpoint, config, threads=threads, workers=workers,
-                phase=f"concurrent{threads}", cpus=[c for group in allocations[threads] for c in group],
-                deadline=deadline, specs=POSITIONS, worker_target=_position_worker, seed=PREFLIGHT_SEED)
+        for phase, specs in (("production", POSITIONS), ("late_parity", LATE_POSITIONS)):
+            measurement = _measure(checkpoint, config, phase=phase, workers=2,
+                cpus=cpus, deadline=deadline, specs=specs, worker_target=_position_worker)
             report["measurements"].append(measurement)
             report["workers_stopped"] &= measurement.get("workers_stopped") is True
             _write_json(target, report)
             if measurement.get("error") or not report["workers_stopped"]:
                 raise RuntimeError(measurement.get("error", "Measurement workers did not stop"))
-        report.update(assess_measurements(report["measurements"]))
+        report.update(assess_measurements(report["measurements"], config))
         if report["admission_gate_passed"]:
-            report["configurations"] = default_configurations(threads=report["selected_layout"]["threads"])
+            report["configurations"] = config
     except BaseException as exc:
         report.update(status="FAIL", admission_gate_passed=False, selected_layout=None,
                       error=f"{type(exc).__name__}: {exc}")

@@ -27,14 +27,14 @@ def test_offline_bundle_pins_fresh_study_and_exact_resources(tmp_path, monkeypat
     assert launcher.validate_prepared(root) == plan
     assert plan["job_name"] == "hunl-p368-sweep-isolation-20261218"
     assert plan["project"] == "praxis-citron-391817" and plan["region"] == "us-central1"
-    assert plan["evaluation_design"] == dict(preferred_layout=dict(workers=3, threads=8),
-        fallback_layout=dict(workers=2, threads=12), pilot_groups=0,
+    assert plan["evaluation_design"] == dict(workers=2, threads=12, pilot_groups=0,
         play_seconds=43200, fixed_hand_target=None, seed=20261223, alpha=.05)
     assert plan["total_hands"] is None and plan["fresh_groups"] is None
     assert not plan["historical_results_pooled"] and plan["pilot_groups"] == 0
     assert plan["common_late_iteration_ceiling"] == 1048576
     assert plan["previous_parallel_late_iteration_ceiling"] == 65536
-    assert plan["native_verification_required"] == ["sampled", "sweep"]
+    assert plan["runtime_revision"] == 2
+    assert plan["native_verification_required"] == ["sweep", "flop", "balanced_continuations"]
     assert plan["task_max_seconds"] == 57600 and plan["scored_play_seconds"] == 43200
     assert plan["setup_max_seconds"] == 10800
     assert plan["preflight_max_seconds"] == 2700
@@ -44,19 +44,28 @@ def test_offline_bundle_pins_fresh_study_and_exact_resources(tmp_path, monkeypat
     assert plan["play_starts_after_all_workers_ready"]
     assert plan["admission_gate_passed_required"]
     assert plan["candidate_minimum_full_sweeps"] == 64
-    assert plan["control_minimum_sampled_updates"] == 64
-    assert plan["previous_control_minimum_sampled_updates"] == 512
+    assert plan["control_minimum_full_sweeps"] == 64
     assert plan["common_minimum_learning_updates"] == 64
-    assert plan["candidate_policy"] == plan["control_policy"] == "SweepIsolationPolicy"
-    assert plan["candidate_arm"] == "sweep" and plan["control_arm"] == "sampled"
-    assert plan["isolated_configuration_field"] == "batch_size"
-    assert plan["matched_river_solver"]
-    for threads in ("8", "12"):
-        arms = plan["configurations_by_threads"][threads]
-        differences = {key for key in arms["sweep"] if arms["sweep"][key] != arms["sampled"][key]}
-        assert differences == {"batch_size"}
-    assert plan["candidate_public_cards_per_sweep"] == 48
-    assert plan["candidate_updates_per_complete_sweep"] == 1
+    assert plan["candidate_policy"] == "CombinedBalancedFlopPolicy"
+    assert plan["control_policy"] == "CombinedSearchPolicy"
+    assert plan["candidate_arm"] == "balanced_flop" and plan["control_arm"] == "combined"
+    assert plan["isolated_component"] == "balanced flop search"
+    assert plan["matched_turn_and_river_solver"]
+    assert plan["fixed_layout"] == dict(workers=2, threads=12)
+    assert plan["workers"] == 2 and plan["native_threads_per_worker"] == 12
+    assert plan["candidate_rollout_workers_per_match"] == 10
+    assert plan["rollout_workers_share_match_cpu_set"]
+    assert plan["rollout_descendants_stopped_required"]
+    assert not plan["continuation_model_matches_live_late_search"]
+    assert set(plan["configurations_by_threads"]) == {"12"}
+    arms = plan["configurations_by_threads"]["12"]
+    for key, value in arms["combined"].items():
+        if key != "early_buckets":
+            assert arms["balanced_flop"][key] == value
+    assert arms["balanced_flop"]["early_buckets"] == 16
+    assert arms["balanced_flop"]["parallel_rollout_workers"] == 10
+    assert plan["common_public_cards_per_sweep"] == 48
+    assert plan["common_updates_per_complete_sweep"] == 1
     assert plan["retained_late_average_delay"] == 16
     assert plan["retained_blueprint_prior_iterations"] == 64
     assert not plan["admission_threshold_is_convergence_guarantee"]
@@ -88,9 +97,10 @@ def test_offline_bundle_pins_fresh_study_and_exact_resources(tmp_path, monkeypat
     assert {"report.json", "summary.md", "engineering_preflight.json"}.issubset(plan["download_files"])
     with tarfile.open(root / "source.tar.gz") as archive:
         names = archive.getnames()
-    for name in ("sweep_isolation_search.py", "combined_range_search.py", "sweep_isolation_preflight.py",
+    for name in ("combined_balanced_flop_search.py", "combined_search.py", "combined_range_search.py", "sweep_isolation_preflight.py",
                  "sweep_isolation_evaluate.py", "sweep_isolation_cloud.py", "combined_affinity.py",
-                 "combined_kernel.cpp", "parallel_kernel.cpp", "throughput_kernel.cpp"):
+                 "combined_kernel.cpp", "parallel_kernel.cpp", "throughput_kernel.cpp",
+                 "balanced_flop_search.py", "balanced_flop_rollouts.py", "flop_kernel.cpp"):
         assert "hunl_escher/" + name in names
     assert not any(name.startswith("outputs/") or name.endswith((".pkl", ".so", ".dylib", ".env")) for name in names)
 
@@ -120,13 +130,14 @@ def test_preparation_without_site_packages_and_valid_shell(tmp_path):
 
 @pytest.mark.parametrize("field,value", [
     ("total_hands", 4000), ("task_max_seconds", 64800), ("workers", 4),
-    ("native_threads_per_worker", 12), ("memory_mib", 200000), ("max_retry_count", 1),
+    ("native_threads_per_worker", 8), ("memory_mib", 200000), ("max_retry_count", 1),
     ("decision_soft_limit_seconds", 75), ("decision_watchdog_seconds", 90),
     ("expected_policy_sha256", "0" * 64), ("historical_results_pooled", True),
     ("common_late_iteration_ceiling", 65536), ("project", "other-project"),
     ("candidate_minimum_full_sweeps", 11), ("retained_blueprint_prior_iterations", 0),
     ("admission_gate_passed_required", False), ("scored_play_seconds", 39600),
-    ("play_starts_after_all_workers_ready", False),
+    ("play_starts_after_all_workers_ready", False), ("runtime_revision", 1),
+    ("candidate_arm", "sweep"), ("rollout_descendants_stopped_required", False),
 ])
 def test_modified_fixed_contract_fails_before_cloud(tmp_path, monkeypatch, launcher, field, value):
     root = tmp_path / "bundle"

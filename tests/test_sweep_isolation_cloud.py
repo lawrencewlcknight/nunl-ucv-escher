@@ -34,7 +34,7 @@ def runtime(tmp_path, monkeypatch):
         calls.append(("preflight", kwargs))
         clock[0] += 120
         return {"status": "PASS", "workers_stopped": True, "admission_gate_passed": True, "fixture": True,
-            "selected_layout": {"workers": 3, "threads": 8}, "configurations": cloud.policy_configurations(8)}
+            "selected_layout": {"workers": 2, "threads": 12}, "configurations": cloud.policy_configurations(12)}
     monkeypatch.setitem(sys.modules, "hunl_escher.sweep_isolation_preflight", SimpleNamespace(run_preflight=preflight))
     return SimpleNamespace(clock=clock, calls=calls, workspace=tmp_path / "worker")
 
@@ -44,8 +44,8 @@ def test_preflight_pass_required_and_setup_does_not_shorten_play(runtime, monkey
         assert runtime.calls[:2] == [("download", "gs://test/output/inputs"), ("torch", 1)]
         assert runtime.calls[2] == ("preflight", dict(max_seconds=2700))
         assert "max_seconds" not in kwargs  # The evaluator owns a fresh fixed 12h play clock.
-        assert kwargs["qualification"]["selected_layout"] == dict(workers=3, threads=8)
-        assert kwargs["qualification"]["configurations"] == cloud.policy_configurations(8)
+        assert kwargs["qualification"]["selected_layout"] == dict(workers=2, threads=12)
+        assert kwargs["qualification"]["configurations"] == cloud.policy_configurations(12)
         assert kwargs["seed"] == 20261223
         return dict(status="COMPLETE_TIME_BUDGET", completed_main_groups=100,
                     completed_hands=200, workers_stopped=True, exploratory=True)
@@ -59,7 +59,7 @@ def test_preflight_pass_required_and_setup_does_not_shorten_play(runtime, monkey
     assert report["engineering_preflight"]["excluded_from_scored_play_budget"]
 
 
-def test_qualified_fallback_allocation_is_used(runtime, monkeypatch):
+def test_qualified_fixed_allocation_is_used(runtime, monkeypatch):
     result = {"status": "PASS", "workers_stopped": True, "admission_gate_passed": True,
               "selected_layout": dict(workers=2, threads=12), "configurations": cloud.policy_configurations(12)}
     monkeypatch.setitem(sys.modules, "hunl_escher.sweep_isolation_preflight", SimpleNamespace(run_preflight=lambda *a, **k: result))
@@ -207,24 +207,32 @@ def test_incomplete_status_exits_unsuccessfully(tmp_path, monkeypatch):
     assert error.value.code == 1
 
 
-@pytest.mark.parametrize("threads", [8, 12])
-def test_configuration_contract_matches_runtime_dataclasses(threads):
+def test_configuration_contract_matches_runtime_dataclasses():
     from hunl_escher.sweep_isolation_evaluate import default_configurations
-    configs = cloud.policy_configurations(threads)
-    assert configs == default_configurations(threads=threads)
-    for key, value in configs["sampled"].items():
-        if key != "batch_size":
-            assert configs["sweep"][key] == value
-    assert configs["sampled"]["late_iterations"] == 1048576
-    assert configs["sweep"]["batch_size"] == 48
-    assert configs["sweep"]["turn_min_iterations"] == 64
-    assert configs["sampled"]["batch_size"] == 1
-    assert configs["sampled"]["turn_min_iterations"] == 64
-    assert configs["sweep"]["late_average_delay"] == 16
-    assert configs["sweep"]["late_prior_iterations"] == 64
+    configs = cloud.policy_configurations()
+    assert configs == default_configurations(threads=12)
+    for arm in ("combined", "balanced_flop"):
+        assert configs[arm]["solver_threads"] == 12
+        assert configs[arm]["late_iterations"] == 1048576
+        assert configs[arm]["batch_size"] == 48
+        assert configs[arm]["turn_min_iterations"] == 64
+        assert configs[arm]["late_average_delay"] == 16
+        assert configs[arm]["late_prior_iterations"] == 64
+    assert configs["balanced_flop"]["parallel_rollout_workers"] == 10
+    assert configs["balanced_flop"]["early_buckets"] == 16
+    assert configs["combined"]["early_buckets"] == 128
+    for key, value in configs["combined"].items():
+        if key != "early_buckets":
+            assert configs["balanced_flop"][key] == value
 
 
-@pytest.mark.parametrize("layout", [dict(workers=4, threads=6), dict(workers=3, threads=12), None])
+@pytest.mark.parametrize("threads", [8, 16, 24])
+def test_unsupported_match_width_is_rejected(threads):
+    with pytest.raises(ValueError, match="twelve-thread"):
+        cloud.policy_configurations(threads)
+
+
+@pytest.mark.parametrize("layout", [dict(workers=4, threads=6), dict(workers=3, threads=8), dict(workers=3, threads=12), None])
 def test_unqualified_layout_never_starts_play(runtime, monkeypatch, layout):
     result = dict(status="PASS", workers_stopped=True, admission_gate_passed=True,
                   selected_layout=layout, configurations=cloud.policy_configurations())

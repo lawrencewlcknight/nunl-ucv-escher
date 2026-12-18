@@ -1,4 +1,4 @@
-"""Twelve hours isolating full river sweeps within the shared throughput solver.
+"""Twelve hours testing balanced flop search atop the combined late-street solver.
 
 Keep imports standard-library-only so preparation works with ``python -S``.
 The existing parallel experiment and its publication destination stay untouched.
@@ -18,7 +18,7 @@ import time
 
 from . import parallel_search_cloud as base
 
-EXPERIMENT = "hunl_p368_sweep_isolation_timed_12h_v1"
+EXPERIMENT = "hunl_p368_combined_balanced_flop_timed_12h_v2"
 TASK_MAX_SECONDS = 16 * 3600
 SETUP_MAX_SECONDS = 3 * 3600
 PREFLIGHT_MAX_SECONDS = 2700
@@ -30,8 +30,7 @@ PUBLICATION_RESERVE_SECONDS = base.PUBLICATION_RESERVE_SECONDS
 PUBLISHER_JOIN_SECONDS = base.PUBLISHER_JOIN_SECONDS
 SEED = 20261223
 COMMON_LATE_ITERATIONS = 1048576
-EVALUATION_DESIGN = dict(preferred_layout=dict(workers=3, threads=8),
-    fallback_layout=dict(workers=2, threads=12), pilot_groups=0,
+EVALUATION_DESIGN = dict(workers=2, threads=12, pilot_groups=0,
     play_seconds=PLAY_SECONDS, fixed_hand_target=None, seed=SEED, alpha=.05)
 PROTECTED_OUTPUT_URIS = (
     "gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-parallel-advanced-search-20261216",
@@ -52,14 +51,18 @@ storage = base.storage
 download_policy = base.download_policy
 
 
-def policy_configurations(threads=8):
+def policy_configurations(threads=12):
     """Mirror runtime dataclasses without importing neural or poker packages."""
-    if threads not in (8, 12):
-        raise ValueError("Only qualified eight- or twelve-thread allocations are supported")
+    if threads != 12:
+        raise ValueError("The amended experiment fixes two twelve-thread match allocations")
     common = dict(base.policy_configurations()["parallel"], seed=SEED,
                   solver_threads=threads, late_iterations=COMMON_LATE_ITERATIONS)
-    common.update(turn_min_iterations=64)
-    return {"sweep": dict(common, batch_size=48), "sampled": dict(common, batch_size=1)}
+    common.update(batch_size=48, turn_min_iterations=64)
+    from .balanced_flop_cloud import policy_configurations as balanced_configurations
+    candidate = dict(balanced_configurations()["balanced_flop"], seed=SEED,
+        solver_threads=threads, late_iterations=COMMON_LATE_ITERATIONS,
+        batch_size=48, turn_min_iterations=64)
+    return {"balanced_flop": candidate, "combined": common}
 
 
 def validate_destination(source_uri, output_uri):
@@ -225,7 +228,7 @@ def run_worker(workspace, source_uri, output_uri, *, task_max_seconds=TASK_MAX_S
         write_json(output / "engineering_preflight.json", preflight)
         layout = preflight.get("selected_layout")
         configurations = preflight.get("configurations")
-        valid_layout = layout in (dict(workers=3, threads=8), dict(workers=2, threads=12))
+        valid_layout = layout == dict(workers=2, threads=12)
         valid_config = valid_layout and configurations == policy_configurations(layout["threads"])
         if (preflight.get("status") != "PASS"
                 or preflight.get("workers_stopped") is not True

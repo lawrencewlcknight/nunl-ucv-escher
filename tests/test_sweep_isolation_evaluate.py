@@ -13,7 +13,7 @@ from hunl_escher.combined_affinity import allocate_cpu_sets
 def row(index, mean=1., complete=True):
     return dict(group_id=index, phase="main", complete=complete,
         legs_bb=[mean - 1, mean + 1] if complete else [1000.],
-        diagnostics={arm: dict(searched_decisions=2, street_2_searched=2, river_sweep_turn_searched_decisions=2,
+        diagnostics={arm: dict(searched_decisions=2, flop_searched_decisions=1 if arm == "balanced_flop" else 0, street_2_searched=2, river_sweep_turn_searched_decisions=2,
             parallel_solve_seconds=4., late_completed_iterations=64,
             parallel_public_card_evaluations=3072) for arm in evaluator.ARMS},
         decision_seconds={arm: [2., 2.] for arm in evaluator.ARMS},
@@ -50,7 +50,7 @@ class Runner:
 def test_twelve_hours_starts_after_readiness_and_is_successful_with_random_sample(tmp_path):
     clock = Clock()
     partial = row(2, complete=False)
-    partial["diagnostics"]["sweep"]["river_sweep_turn_fallback_decisions"] = 3
+    partial["diagnostics"]["balanced_flop"]["river_sweep_turn_fallback_decisions"] = 3
     runner = Runner(clock, [row(0, 1), row(1, 3)], [partial])
     report = evaluator.evaluate_with_runner(runner, tmp_path, identity={}, configurations={},
         qualification={}, clock=clock)
@@ -66,7 +66,7 @@ def test_twelve_hours_starts_after_readiness_and_is_successful_with_random_sampl
     assert report["plan"]["planned_hands"] is report["plan"]["planned_groups"] is None
     assert "missing_groups" not in report
     assert report["workers_stopped"] and runner.closed
-    assert report["attempt_diagnostics"]["search_diagnostics"]["sweep"]["river_sweep_turn_fallback_decisions"] == 3
+    assert report["attempt_diagnostics"]["search_diagnostics"]["balanced_flop"]["river_sweep_turn_fallback_decisions"] == 3
     assert len((tmp_path / "main.jsonl").read_text().splitlines()) == 3
     assert json.loads((tmp_path / "report.json").read_text()) == report
     assert "Incomplete pairs: 1" in (tmp_path / "summary.md").read_text()
@@ -106,7 +106,7 @@ def test_initialization_failure_stops_workers_and_never_starts_clock(tmp_path):
 def test_analysis_failure_preserves_raw_rows_and_shutdown_proof(tmp_path):
     clock = Clock()
     malformed = row(0)
-    malformed["decision_streets"]["sweep"] = []
+    malformed["decision_streets"]["balanced_flop"] = []
     report = evaluator.evaluate_with_runner(Runner(clock, [malformed]), tmp_path,
         identity={}, configurations={}, qualification={}, clock=clock)
     assert report["status"] == "EVALUATION_ERROR" and report["workers_stopped"]
@@ -191,7 +191,7 @@ def test_timed_collector_requeues_whole_pairs_then_cancels_inflight(monkeypatch)
             value["finished_monotonic"] = clock()
             runner.progress.put((0, "result", value))
         else:
-            value["active_decision"] = dict(started_monotonic=clock(), hard_deadline_monotonic=75., arm="sweep")
+            value["active_decision"] = dict(started_monotonic=clock(), hard_deadline_monotonic=75., arm="balanced_flop")
             runner.progress.put((0, "progress", value))
     runner = make_collector(monkeypatch, clock, on_task)
     result = runner.collect_until(.03, started=0.)
@@ -264,11 +264,11 @@ def test_callback_failure_cannot_remove_an_accepted_pair_from_collection(monkeyp
 
 
 def test_production_qualification_must_be_passed_and_use_exact_checkpoint_and_configs(monkeypatch):
-    configurations = {"sweep": dict(seed=evaluator.DEFAULT_SEED), "sampled": dict(seed=evaluator.DEFAULT_SEED)}
+    configurations = {"balanced_flop": dict(seed=evaluator.DEFAULT_SEED), "combined": dict(seed=evaluator.DEFAULT_SEED)}
     monkeypatch.setattr(evaluator, "default_configurations", lambda threads: deepcopy(configurations))
     qualification = dict(status="PASS", admission_gate_passed=True, workers_stopped=True,
-        checkpoint_sha256="abc", selected_layout=dict(workers=3, threads=8), configurations=configurations)
-    assert evaluator.validate_qualification(qualification, "abc") == (3, 8, configurations)
+        checkpoint_sha256="abc", selected_layout=dict(workers=2, threads=12), configurations=configurations)
+    assert evaluator.validate_qualification(qualification, "abc") == (2, 12, configurations)
     for key, value in [("status", "FAIL"), ("admission_gate_passed", False), ("workers_stopped", False),
                        ("checkpoint_sha256", "different"), ("selected_layout", dict(workers=4, threads=6)),
                        ("configurations", {})]:
@@ -276,15 +276,19 @@ def test_production_qualification_must_be_passed_and_use_exact_checkpoint_and_co
             evaluator.validate_qualification(dict(qualification, **{key: value}), "abc")
 
 
-def test_qualified_agent_configs_isolate_river_integration_only():
-    configurations = evaluator.default_configurations(threads=8)
-    candidate, control = configurations["sweep"], configurations["sampled"]
-    assert candidate["batch_size"] == 48 and control["batch_size"] == 1
-    assert {name for name in candidate if candidate[name] != control[name]} == {"batch_size"}
+def test_qualified_agents_share_all_late_settings_and_only_candidate_adds_flop():
+    configurations = evaluator.default_configurations(threads=12)
+    candidate, control = configurations["balanced_flop"], configurations["combined"]
+    assert candidate["batch_size"] == control["batch_size"] == 48
+    shared = candidate.keys() & control.keys()
+    assert all(candidate[name] == control[name] for name in shared if not name.startswith("early_"))
     assert candidate["turn_min_iterations"] == control["turn_min_iterations"] == 64
     assert candidate["late_iterations"] == control["late_iterations"] == 1048576
     assert candidate["max_decision_seconds"] == 60
-    assert candidate["solver_threads"] == 8
+    assert candidate["solver_threads"] == control["solver_threads"] == 12
+    assert candidate["parallel_rollout_workers"] == 10
+    with pytest.raises(ValueError, match="twelve-thread"):
+        evaluator.default_configurations(threads=8)
 
 
 def test_per_arm_diagnostics_use_same_compiled_backend_prefix():
@@ -299,20 +303,21 @@ def test_per_arm_diagnostics_use_same_compiled_backend_prefix():
     assert "one CFR round" in result["iteration_scope"]
 
 
-def test_turn_search_must_be_deployed_by_both_arms_for_integration_comparison():
+def test_candidate_must_deploy_flop_search_for_the_comparison_to_be_meaningful():
     value = row(0)
-    value["diagnostics"]["sampled"]["street_2_searched"] = 0
+    value["diagnostics"]["balanced_flop"]["flop_searched_decisions"] = 0
     result = evaluator.summarize([value])
     assert not result["comparison_meaningful"]
-    assert "never deployed turn search" in result["search_coverage_caveat"]
+    assert "never deployed balanced flop search" in result["search_coverage_caveat"]
 
 
 def test_arm_cannot_silently_invoke_wrong_river_integration():
     configurations = evaluator.default_configurations()
-    with pytest.raises(ValueError, match="integration mode"):
-        evaluator.search_factory("sampled", None, None, configurations["sweep"], 1)
+    for arm in evaluator.ARMS:
+        with pytest.raises(ValueError, match="full river-sweep integration"):
+            evaluator.search_factory(arm, None, None, dict(configurations[arm], batch_size=1), 1)
     with pytest.raises(ValueError, match="Unknown search arm"):
-        evaluator.search_factory("parallel", None, None, configurations["sampled"], 1)
+        evaluator.search_factory("parallel", None, None, configurations["combined"], 1)
 
 
 def test_design_records_identical_admission_and_the_shared_solver(tmp_path):
@@ -320,12 +325,17 @@ def test_design_records_identical_admission_and_the_shared_solver(tmp_path):
     evaluator.evaluate_with_runner(Runner(clock), tmp_path, identity={},
         configurations=evaluator.default_configurations(), qualification={}, clock=clock)
     design = json.loads((tmp_path / "design.json").read_text())
-    assert design["experiment"] == "hunl_p368_sweep_isolation_timed_12h_v1"
+    assert design["experiment"] == "hunl_p368_combined_balanced_flop_timed_12h_v2"
     assert design["shared_turn_admission_rounds"] == 64
     assert design["budget"]["candidate_turn_minimum_rounds"] == design["budget"]["control_turn_minimum_rounds"] == 64
     assert "same throughput-optimised compiled solver" in design["control"]
     assert "never card-evaluation count" in design["shared_turn_mixture_rule"]
     assert design["plan"]["all_hands_main"] and design["plan"]["pilot_groups"] == 0
+    assert design["budget"]["candidate_public_rivers_per_turn_round"] == design["budget"]["control_public_rivers_per_turn_round"] == 48
+    assert design["workers"] == 2 and design["native_threads_per_worker"] == 12
+    assert design["rollout_workers_per_match"] == 10
+    assert "not nested combined search" in design["continuation_model"]
+    assert design["isolated_change"] == "balanced flop search; identical combined turn/river search"
 
 
 def test_play_start_callback_follows_readiness_and_precedes_first_pair(tmp_path):
@@ -357,3 +367,87 @@ def test_initialization_failure_never_announces_play_started(tmp_path):
         identity={}, configurations={}, qualification={}, clock=clock,
         on_play_start=lambda timing: pytest.fail("No play before worker readiness"))
     assert report["status"] == "EVALUATION_ERROR" and report["workers_stopped"]
+
+
+def test_both_native_kernels_and_rollout_pool_warm_before_worker_ready(monkeypatch):
+    import torch
+    from hunl_escher import checkpointing, game, combined_range_search, flop_solver, balanced_flop_rollouts
+    events = []
+    monkeypatch.setattr(torch, "set_num_threads", lambda value: None)
+    monkeypatch.setattr(torch, "set_num_interop_threads", lambda value: None)
+    monkeypatch.setattr(checkpointing, "load_checkpoint_payload", lambda _: {"game": {"action_menu": "fixed"}})
+    fake_game = SimpleNamespace(action_menu="fixed")
+    blueprint = SimpleNamespace(feature_encoder=SimpleNamespace(metadata=lambda: {"version": 3}))
+    monkeypatch.setattr(game, "load_hunl_game", lambda menu: fake_game)
+    monkeypatch.setattr(checkpointing, "LoadedHUNLPolicy", lambda *args: blueprint)
+    monkeypatch.setattr(combined_range_search, "warmup_compiled", lambda: events.append("combined"))
+    monkeypatch.setattr(flop_solver, "warmup_compiled", lambda: events.append("flop"))
+    def pool(workers, **kwargs):
+        assert workers == 10 and kwargs["action_menu"] == "fixed"
+        assert kwargs["feature_encoder_metadata"] == {"version": 3}
+        events.append("pool")
+    monkeypatch.setattr(balanced_flop_rollouts, "get_worker_pool", pool)
+    monkeypatch.setattr(balanced_flop_rollouts, "shutdown_worker_pools", lambda: events.append("shutdown"))
+    monkeypatch.setattr(evaluator.os, "setsid", lambda: events.append("new_group"))
+    monkeypatch.setattr(evaluator, "apply_cpu_set", lambda cpus: tuple(cpus))
+    messages = SimpleNamespace(put=lambda message: events.append(message[1]))
+    tasks = SimpleNamespace(get=lambda: None)
+    evaluator._worker_loop(0, tasks, messages, "checkpoint", {"balanced_flop": {"parallel_rollout_workers": 10}},
+        cpu_sets=[list(range(12))])
+    assert events == ["new_group", "combined", "flop", "pool", "ready", "shutdown"]
+
+
+def test_initialization_failure_still_closes_rollout_children(monkeypatch):
+    from hunl_escher import balanced_flop_rollouts
+    events = []
+    monkeypatch.setattr(evaluator.os, "setsid", lambda: None)
+    monkeypatch.setattr(evaluator, "apply_cpu_set", lambda cpus: cpus)
+    def fail(*args): raise RuntimeError("rollout pool startup failed")
+    monkeypatch.setattr(evaluator, "_initialize", fail)
+    monkeypatch.setattr(balanced_flop_rollouts, "shutdown_worker_pools", lambda: events.append("shutdown"))
+    messages = Queue()
+    evaluator._worker_loop(0, None, messages, "checkpoint", {}, cpu_sets=[list(range(12))])
+    assert messages.get_nowait() == (0, "error", "RuntimeError: rollout pool startup failed")
+    assert messages.empty() and events == ["shutdown"]
+
+
+def test_cancellation_checks_descendants_after_stopping_match_parents(monkeypatch):
+    from hunl_escher import balanced_flop_evaluate
+    live_groups = {123, 456}
+    calls = []
+    class Process:
+        def __init__(self, pid): self.pid, self.alive, self.exitcode = pid, True, None
+        def is_alive(self): return self.alive
+        def terminate(self): self.alive, self.exitcode = False, -15
+        def kill(self): self.alive, self.exitcode = False, -9
+        def join(self, timeout): pass
+    runner = object.__new__(evaluator.HeadToHeadRunner)
+    runner.closed, runner._rollout_groups_stopped = False, False
+    runner.processes = {0: Process(123), 1: Process(456)}
+    queue = SimpleNamespace(close=lambda: None, cancel_join_thread=lambda: None)
+    runner.queues, runner.progress = {0: queue, 1: queue}, queue
+    def killpg(pid, signal):
+        assert not any(process.is_alive() for process in runner.processes.values())
+        calls.append(pid)
+        live_groups.remove(pid)
+    monkeypatch.setattr(balanced_flop_evaluate.os, "killpg", killpg)
+    monkeypatch.setattr(balanced_flop_evaluate, "_live_group_members", lambda groups: sorted(groups & live_groups))
+    runner.close()
+    assert runner.workers_stopped and runner._rollout_groups_stopped
+    assert calls == [123, 456] and not live_groups
+    runner.close()
+    assert calls == [123, 456]
+
+
+def test_balanced_flop_quality_includes_child_cpu_and_keeps_control_name():
+    value = row(0)
+    value["diagnostics"]["balanced_flop"]["flop_rollout_worker_cpu_seconds"] = 8.
+    result = evaluator.summarize([value])
+    assert set(result["search_diagnostics"]) == {"balanced_flop", "combined"}
+    assert result["balanced_flop_quality"]["accepted_flop_decisions"] == 1
+    usage = result["balanced_flop_resource_usage"]
+    assert usage["parent_cpu_seconds"] == 40.
+    assert usage["rollout_worker_cpu_seconds"] == 8.
+    assert usage["measured_total_cpu_seconds"] == 48.
+    assert usage["mean_effective_cores_cpu_over_wall"] == 12.
+    assert "excludes" in result["cpu_measurement_scope"]
