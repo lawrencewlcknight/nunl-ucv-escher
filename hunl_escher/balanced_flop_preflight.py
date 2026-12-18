@@ -22,11 +22,15 @@ import numpy as np
 from .flop_search_preflight import POSITIONS, fixed_position
 from .search_evaluate import _write_json
 
-PREFLIGHT_REVISION = 1
+PREFLIGHT_REVISION = 2
 PREFLIGHT_SEED = 2026121807
 MAX_PREFLIGHT_SECONDS = 900.
 MEASUREMENT_SLOP_SECONDS = .25
-LATE_PARITY_ITERATIONS = 512
+# This is a bounded engineering fixture, not a played-agent iteration limit.
+# The fixed seed samples one river card only three times by update 512, so
+# both correct agents reject that solution under their four-update minimum.
+# At 1024 updates every card has at least eleven visits for this fixture.
+LATE_PARITY_ITERATIONS = 1024
 FLOP_POSITIONS = POSITIONS[:3]
 LATE_POSITIONS = POSITIONS[3:]
 
@@ -296,7 +300,16 @@ def assess_measurements(measurements, config):
                 if row["diagnostics"].get("late_completed_iterations", 0) != LATE_PARITY_ITERATIONS:
                     failures.append(f"worker{worker}/{spec['name']}: late parity did not finish fixed work")
                 if row["diagnostics"].get("searched_decisions", 0) != 1:
-                    failures.append(f"worker{worker}/{spec['name']}: late reference fell back")
+                    diagnostics = row["diagnostics"]
+                    reasons = {key: value for key, value in diagnostics.items()
+                               if value and (key.startswith("late_rejected_")
+                                             or key.startswith("river_rejected_")
+                                             or key.startswith("stop_"))}
+                    coverage = {key: diagnostics[key] for key in (
+                        "late_completed_iterations", "parallel_backend_turn_distinct_boards",
+                        "parallel_backend_turn_boards_at_least_four_sweeps") if key in diagnostics}
+                    failures.append(f"worker{worker}/{spec['name']}/{row['arm']}: "
+                        f"late reference fell back; rejection_counters={reasons}, coverage={coverage}")
             actions = set(candidate["probabilities"]) | set(control["probabilities"])
             difference = max(abs(candidate["probabilities"].get(action, 0.)
                                  - control["probabilities"].get(action, 0.)) for action in actions)
@@ -310,6 +323,7 @@ def assess_measurements(measurements, config):
                        for r in by_phase.get("production", []) if r["position"] == FLOP_POSITIONS[0]["name"]]
     return dict(status="PASS" if not failures else "FAIL", admission_gate_passed=not failures,
         failures=failures, accepted_fixed_flops_by_worker=accepted, late_parity=parity,
+        late_parity_iterations=LATE_PARITY_ITERATIONS,
         throughput=dict(historical_batches_per_second=baseline_rate,
             concurrent_candidate_batches_per_second=candidate_rates, performance_gate=False,
             caveat="Different estimators, representations and admission gates: descriptive throughput only."),
@@ -531,6 +545,7 @@ def run_preflight(checkpoint, output, *, max_seconds=MAX_PREFLIGHT_SECONDS,
     report = dict(status="FAIL", admission_gate_passed=False, revision=PREFLIGHT_REVISION,
         checkpoint_sha256=sha256_file(checkpoint), seed=PREFLIGHT_SEED,
         maximum_seconds=max_seconds, decision_seconds=60., positions=list(POSITIONS),
+        late_parity_iterations=LATE_PARITY_ITERATIONS,
         fixed_positions_are_not_pilot_hands=True, workers_stopped=True, measurements=[],
         minimum_accepted_flops_per_worker=1, sample_adaptation=False,
         measurement_tolerance_seconds=MEASUREMENT_SLOP_SECONDS,

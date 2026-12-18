@@ -10,7 +10,7 @@ There is no pilot, training, external benchmark or automatic extension.
 
 | Setting | Fixed value |
 | --- | --- |
-| Run | `hunl-p368-balanced-flop-search-20261218` |
+| Run | `hunl-p368-balanced-flop-search-20261218-r2` |
 | Project / region | `praxis-citron-391817` / `us-central1` |
 | Machine | One standard `c4-standard-24` |
 | Resources | 24 vCPU, 84,000 MiB memory, 100 GB disk |
@@ -94,6 +94,9 @@ candidate admission, shared late-street behavior, deadline cancellation and
 shutdown under the intended concurrent allocation. A failed or missing gate
 produces `QUALITY_GATE_FAILED` and zero scored hands. Engineering positions are
 not excluded pilot games, and passing the gate does not establish strength.
+The fixed late-street parity check uses 1,024 completed updates for both agents;
+all production support requirements still apply. It must compare accepted search
+strategies, not two identical P368 fallbacks.
 
 Reports preserve complete and partial pairs, fallback decisions, worst-branch
 support and stability per decision, completed learning work, payoff variability, policy mixtures, timing,
@@ -122,12 +125,42 @@ Real-checkpoint adapter checks found zero scalar-versus-parallel payoff error
 on their fixed samples, passed all 32 independent IID comparisons, and verified
 blocker handling, importance weights and the constrained public-policy update.
 Candidate and control also returned identical turn and river action probabilities
-after 512 completed updates each on the fixed late-street checks. All rollout
+after 512 completed updates each in the original local checks. That equality alone
+was insufficient: the subsequent cloud preflight, using its pinned seed, exposed
+identical turn fallbacks rather than accepted search strategies. All rollout
 children stopped. These are engineering checks on selected positions,
 not estimates of deployment frequency, cloud throughput or playing strength.
 The complete local record, including earlier diagnostic configurations, is saved
 in `outputs/balanced-flop-local-validation-20261218.json`. The two-match Linux
 preflight remains mandatory; local success does not bypass it.
+
+## December 18 preflight failure and revision 2
+
+The original job `hunl-p368-balanced-flop-search-20261218` stopped before scored
+play with `QUALITY_GATE_FAILED`. All six production flop checks passed, the
+continuation/backend checks passed, and worker shutdown was verified. The only
+failure was the turn portion of the fixed-work candidate/control check.
+
+With preflight seed `2026121807`, 512 sampled updates visited all 48 public river
+cards but visited card 45 only three times. The unchanged turn admission rule
+requires at least four updates for every card. Both agents correctly fell back,
+so the deployment test correctly refused to treat equal fallback probabilities
+as evidence that searched policies agree.
+
+Revision 2 increases only this fixed engineering workload to 1,024 updates. The
+same seed then samples every card at least 11 times. The revision retains the
+60-second decision allowance, 900-second preflight cap, all admission thresholds,
+both scored-agent configurations, and the fixed 500-pair target. The launcher
+rejects revision-1 prepared bundles and defaults to a fresh `-r2` destination;
+the failed run and its reports remain intact.
+
+The real P368 checkpoint reproduced the 512-update coverage fallback locally.
+At 1,024 updates both agents accepted turn and river search and returned exactly
+equal action probabilities. Measured decision times were 35.26/23.99 seconds on
+the turn and 2.22/2.12 seconds on the river (candidate/control). These sequential
+macOS checks are recorded in `outputs/balanced-flop-retry-validation-20261218.json`;
+the two-worker Linux preflight remains mandatory before scored play. All 91
+targeted preflight, cloud-worker and launcher tests passed.
 
 ## Offline preparation
 
@@ -137,8 +170,8 @@ Preparation does not submit paid compute and refuses an existing bundle.
 ```bash
 cd /Users/lawrenceknight/Documents/deep_cfr_v3/hunl-ucv-escher
 python3 -S tools/launch_balanced_flop_search.py \
-  --run-name hunl-p368-balanced-flop-search-20261218 \
-  --output outputs/cloud-hunl-p368-balanced-flop-search-20261218
+  --run-name hunl-p368-balanced-flop-search-20261218-r2 \
+  --output outputs/cloud-hunl-p368-balanced-flop-search-20261218-r2
 ```
 
 The bundle includes `launch.json`, `job.json`, `run.sh` and an allowlisted source
@@ -151,7 +184,7 @@ Submission is a separate explicit action:
 
 ```bash
 python3 -S tools/launch_balanced_flop_search.py \
-  --submit-prepared outputs/cloud-hunl-p368-balanced-flop-search-20261218
+  --submit-prepared outputs/cloud-hunl-p368-balanced-flop-search-20261218-r2
 ```
 
 Submission revalidates the prepared artifacts and pinned remote manifest,

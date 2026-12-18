@@ -13,7 +13,7 @@ import tarfile
 import launch_parallel_search as original
 from hunl_escher import balanced_flop_cloud as cloud
 
-DEFAULT_RUN_NAME = "hunl-p368-balanced-flop-search-20261218"
+DEFAULT_RUN_NAME = "hunl-p368-balanced-flop-search-20261218-r2"
 DEFAULT_OUTPUT = Path("outputs") / ("cloud-" + DEFAULT_RUN_NAME)
 DESTINATION_FIELDS = ("project", "region", "service_account", "job_name", "uri", "source_sha256")
 SOURCE_OBJECTS = original.SOURCE_OBJECTS
@@ -26,7 +26,7 @@ verify_empty_prefix = original.verify_empty_prefix
 
 def fixed_contract():
     fields = original.fixed_contract()
-    fields.update(experiment=cloud.EXPERIMENT, runtime_revision=1,
+    fields.update(experiment=cloud.EXPERIMENT, runtime_revision=2,
         project=original.DEFAULT_PROJECT, region=original.DEFAULT_REGION,
         service_account=original.DEFAULT_SERVICE_ACCOUNT,
         evaluation_design=dict(cloud.EVALUATION_DESIGN),

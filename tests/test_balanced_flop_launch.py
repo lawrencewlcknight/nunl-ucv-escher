@@ -25,7 +25,8 @@ def test_offline_bundle_pins_fresh_study_and_exact_resources(tmp_path, monkeypat
     root = tmp_path / "bundle"
     plan = launcher.build_bundle(root)
     assert launcher.validate_prepared(root) == plan
-    assert plan["job_name"] == "hunl-p368-balanced-flop-search-20261218"
+    assert plan["job_name"] == "hunl-p368-balanced-flop-search-20261218-r2"
+    assert plan["runtime_revision"] == 2
     assert plan["project"] == "praxis-citron-391817" and plan["region"] == "us-central1"
     assert plan["evaluation_design"] == dict(workers=2, threads=12, pilot_groups=0,
         main_groups=500, seed=20261220, alpha=.05)
@@ -94,6 +95,7 @@ def test_preparation_without_site_packages_and_valid_shell(tmp_path):
 
 
 @pytest.mark.parametrize("field,value", [
+    ("runtime_revision", 1),
     ("total_hands", 4000), ("task_max_seconds", 43200), ("workers", 4),
     ("native_threads_per_worker", 8), ("memory_mib", 200000), ("max_retry_count", 1),
     ("decision_soft_limit_seconds", 75), ("decision_watchdog_seconds", 90),

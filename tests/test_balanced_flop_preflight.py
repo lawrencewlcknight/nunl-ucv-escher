@@ -1,10 +1,13 @@
 """Deployment admission cannot silently become a fallback-only experiment."""
 from copy import deepcopy
+import random
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from hunl_escher.balanced_flop_preflight import (
-    FLOP_POSITIONS, LATE_POSITIONS, LATE_PARITY_ITERATIONS,
+    FLOP_POSITIONS, LATE_POSITIONS, LATE_PARITY_ITERATIONS, PREFLIGHT_SEED,
     assess_measurements, run_preflight, verify_admission_rules,
 )
 
@@ -48,6 +51,7 @@ def test_real_layout_and_unchanged_late_policies_qualify():
     assert result["status"] == "PASS" and result["admission_gate_passed"]
     assert result["accepted_fixed_flops_by_worker"] == {"0": 3, "1": 3}
     assert len(result["late_parity"]) == 4
+    assert result["late_parity_iterations"] == LATE_PARITY_ITERATIONS
     assert not result["throughput"]["performance_gate"]
 
 
@@ -146,6 +150,55 @@ def test_late_reference_requires_equal_completed_work_and_policy(change):
     else:
         data[2]["records"][1] = deepcopy(row)
     assert assess_measurements(data, CONFIG)["status"] == "FAIL"
+
+
+def test_late_fixed_work_covers_each_public_card_without_relaxing_played_agent_gates():
+    from hunl_escher.balanced_flop_evaluate import default_configurations
+    from hunl_escher.parallel_range_search import ParallelRangeSearch
+    configurations = default_configurations()
+    turn = next(spec for spec in LATE_POSITIONS if spec["street"] == 2)
+    board = turn["board"][:4]
+    # Use the genuine backend's card scheduler with only tree construction and
+    # traversal stubbed out. This regression reproduces the failed cloud gate
+    # without spending a minute solving a poker game.
+    solver = SimpleNamespace(
+        street=2, batch_size=configurations["parallel"]["batch_size"],
+        rng=np.random.default_rng(random.Random(PREFLIGHT_SEED).getrandbits(64)),
+        board_counts={card: 0 for card in range(52) if card not in board},
+        tree_preparation_seconds=0., traversal_seconds=0., _executor=None,
+        _pack=lambda card: card, _admit=lambda size: None,
+        _working_bytes=lambda item: 0, _pair=lambda item: {}, _check=lambda: None)
+    old_counts = None
+    for iteration in range(LATE_PARITY_ITERATIONS):
+        cards, _ = ParallelRangeSearch._batch(solver)
+        for card in set(cards):
+            solver.board_counts[card] += 1
+        if iteration + 1 == 512:
+            old_counts = dict(solver.board_counts)
+    assert old_counts is not None
+    assert [(card, count) for card, count in old_counts.items() if count < 4] == [(45, 3)]
+    assert min(solver.board_counts.values()) == 11
+    for config in configurations.values():
+        assert config["late_iterations"] == 1048576
+        assert config["turn_min_iterations"] == 512
+        assert config["late_min_board_samples"] == 48
+        assert config["turn_min_updates_per_board"] == 4
+        assert config["max_decision_seconds"] == 60.
+        assert len(solver.board_counts) >= config["late_min_board_samples"]
+        assert min(solver.board_counts.values()) >= config["turn_min_updates_per_board"]
+
+
+def test_late_fallback_failure_identifies_arm_and_coverage_rejection():
+    data = measurements()
+    row = next(row for row in data[2]["records"] if row["street"] == 2)
+    row["diagnostics"].update(searched_decisions=0, late_rejected_board_coverage=1,
+        parallel_backend_turn_distinct_boards=48,
+        parallel_backend_turn_boards_at_least_four_sweeps=47)
+    result = assess_measurements(data, CONFIG)
+    message = next(message for message in result["failures"] if "late reference fell back" in message)
+    assert f"worker{row['worker_id']}/{row['position']}/{row['arm']}" in message
+    assert "late_rejected_board_coverage" in message
+    assert "parallel_backend_turn_boards_at_least_four_sweeps': 47" in message
 
 
 def test_missing_phase_cannot_silently_omit_comparator():
