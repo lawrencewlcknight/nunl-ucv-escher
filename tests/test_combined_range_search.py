@@ -9,10 +9,11 @@ import pytest
 from hunl_escher.game import load_hunl_game
 from hunl_escher.modicum import BlueprintOracle, HANDS
 from hunl_escher.parallel_range_search import ParallelRangeSearch
+from hunl_escher.throughput_range_search import ThroughputRangeSearch
 from hunl_escher.river_sweep_range_search import RiverSweepRangeSearch
 from hunl_escher.range_search import RangeSearchLimit
 from hunl_escher.combined_range_search import (CombinedRangeSearch, verify_backend, warmup_compiled,
-                                               native_handoff_reserve)
+                                               native_handoff_reserve, verify_sampled_backend)
 
 
 class Prior:
@@ -244,9 +245,68 @@ def test_invalid_backend_configuration_is_rejected(kwargs):
         make(**kwargs)
 
 
-def test_turn_requires_all_48_cards():
-    with pytest.raises(ValueError, match='all 48'):
-        make(street=2, batch_size=1)
+@pytest.mark.parametrize('threads', [1, 8, 12])
+def test_sampled_turn_matches_throughput_stream_tables_and_policy(threads):
+    options = dict(street=2, batch_size=1, threads=threads, seed=73,
+                   max_raises=1, average_delay=2)
+    candidate, reference = make(**options), make(ThroughputRangeSearch, **options)
+    try:
+        for rounds in (1, 2, 4, 7):
+            candidate.advance(rounds)
+            reference.advance(rounds)
+            same_learning(candidate, reference)
+        result = candidate.diagnostics()
+        assert result['completed_sampled_rounds'] == 14
+        assert result['completed_full_sweeps'] == 0
+        assert result['completed_card_evaluations'] == 14
+        assert result['completed_seat_evaluations'] == 28
+        assert result['native_commit_copy_bytes'] == 0
+        assert any(0 < node.sweeps < candidate.iterations for node in candidate.nodes.values())
+        rows = np.zeros((len(candidate._native_tables), 2), dtype=np.uint64)
+        candidate.native_library.hunl_combined_stats(candidate._handle,
+            candidate._resident_stats.ctypes.data, candidate._resident_boards.ctypes.data,
+            rows.ctypes.data, len(rows))
+        assert rows.tolist() == [[node.sweeps, node.average_sweeps]
+                                 for node in candidate._native_tables]
+    finally:
+        candidate.close()
+        reference.close()
+
+
+@pytest.mark.parametrize('prefix', [1, 2])
+@pytest.mark.parametrize('abort', ['first_seat', 'second_seat', 'after_staging'])
+def test_sampled_cancel_retains_unvisited_tables_and_rng_then_resumes(prefix, abort):
+    options = dict(street=2, batch_size=1, threads=4, seed=17,
+                   max_raises=0, average_delay=2)
+    candidate, reference = make(**options), make(ThroughputRangeSearch, **options)
+    try:
+        candidate.advance(prefix)
+        reference.advance(prefix)
+        before_rng = candidate.rng.bit_generator.state
+        saved = {key: (node.regrets.copy(), node.strategy_sum.copy(),
+                       node.sweeps, node.average_sweeps)
+                 for key, node in candidate.nodes.items()}
+        if abort == 'after_staging':
+            candidate._abort_after_card = 48
+        else:
+            candidate._abort_after_seat = 0 if abort == 'first_seat' else 1
+        result = candidate.advance(65)
+        assert result['stopped_reason'] == 'deadline'
+        assert candidate.iterations == prefix
+        assert candidate.rng.bit_generator.state == before_rng
+        for key, (regrets, sums, sweeps, average_sweeps) in saved.items():
+            node = candidate.nodes[key]
+            np.testing.assert_array_equal(node.regrets, regrets)
+            np.testing.assert_array_equal(node.strategy_sum, sums)
+            assert (node.sweeps, node.average_sweeps) == (sweeps, average_sweeps)
+        candidate._abort_after_seat = candidate._abort_after_card = -1
+        # Cross the buffered draw boundary and revisit previous boards.
+        candidate.advance(65)
+        reference.advance(65)
+        same_learning(candidate, reference, tolerance=1e-8)
+    finally:
+        candidate.close()
+        reference.close()
 
 
 def test_backend_startup_verifies_independent_full_sweep_and_atomicity():
@@ -257,6 +317,66 @@ def test_backend_startup_verifies_independent_full_sweep_and_atomicity():
     assert result['maximum_absolute_error'] < result['absolute_tolerance']
     assert result['admission_reference']['completed_full_sweeps'] == 64
     assert result['admission_reference']['maximum_policy_error'] < 1e-11
+
+
+def test_sampled_backend_startup_verifies_stream_parity_and_atomicity():
+    metadata = warmup_compiled(batch_size=1)
+    assert metadata['compiled_backend'] == 'cpp17_combined_resident_sampled'
+    assert metadata['public_cards_per_turn_sweep'] == 1
+    assert 'touched tables' in metadata['commit']
+    assert warmup_compiled()['public_cards_per_turn_sweep'] == 48
+    result = verify_sampled_backend()
+    assert result['status'] == 'VERIFIED'
+    assert result['maximum_absolute_error'] < result['absolute_tolerance']
+    assert len(result['checks']) == 4
+
+
+def test_sampled_preparation_failure_keeps_committed_prefix_rng(monkeypatch):
+    options = dict(street=2, batch_size=1, threads=2, seed=17, max_raises=0)
+    candidate, reference = make(**options), make(ThroughputRangeSearch, **options)
+    original = candidate._register
+    registrations = []
+    def fail_second(card):
+        registrations.append(card)
+        if len(registrations) == 2:
+            raise RangeSearchLimit('injected during lazy board preparation')
+        return original(card)
+    try:
+        monkeypatch.setattr(candidate, '_register', fail_second)
+        result = candidate.advance(65)
+        assert result['stopped_reason'] == 'structural_limit'
+        assert candidate.iterations == 1
+        reference.advance(1)
+        same_learning(candidate, reference)
+        monkeypatch.setattr(candidate, '_register', original)
+        candidate.advance(65)
+        reference.advance(65)
+        same_learning(candidate, reference, tolerance=1e-8)
+    finally:
+        candidate.close()
+        reference.close()
+
+
+def test_sampled_nonfinite_staging_and_expiry_leave_prior_policy_and_rng():
+    state = public_state(2)
+    state.apply_action(state.decision_view().action_menu.index('all_in'))
+    candidate = make(street=2, state=state, batch_size=1, max_raises=0, threads=2)
+    try:
+        candidate.advance(1)
+        candidate.root.regrets[:] = np.finfo(np.float64).max
+        regrets, sums = candidate.root.regrets.copy(), candidate.root.strategy_sum.copy()
+        rng = candidate.rng.bit_generator.state
+        result = candidate.advance(2)
+        assert result['stopped_reason'] == 'nonfinite_update'
+        assert candidate.iterations == 1
+        assert candidate.rng.bit_generator.state == rng
+        np.testing.assert_array_equal(candidate.root.regrets, regrets)
+        np.testing.assert_array_equal(candidate.root.strategy_sum, sums)
+        result = candidate.advance(3, deadline=time.monotonic()-1)
+        assert result['stopped_reason'] == 'deadline' and candidate.iterations == 1
+        assert candidate.rng.bit_generator.state == rng
+    finally:
+        candidate.close()
 
 
 def test_failed_python_table_registration_is_closed_and_stats_capacity_is_bounded(monkeypatch):

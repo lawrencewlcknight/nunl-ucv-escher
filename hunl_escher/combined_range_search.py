@@ -1,13 +1,16 @@
-"""Resident exact full-public-river sweeps with constant-time bank commits.
+"""Resident full-public-river sweeps and matched single-card sampled updates.
 
 Both seats evaluate all 48 public rivers against one frozen profile on turn.
 Ordered reductions and blocker-aware 48/44 chance weights reproduce the existing
 sweep game. River retains alternating CFR+. Only completed whole rounds publish
 new learning; Python views are rebound after each native call to the live bank.
 No learned strategy crosses decisions. Trees and native scratch are reused.
+The optional single-card turn mode shares the same traversal and worker team,
+but publishes only visited tables through independent table-bank flips.
 """
 from __future__ import annotations
 
+import copy
 import ctypes
 import hashlib
 import os
@@ -27,6 +30,7 @@ from .search_cfr import SearchBudgetExpired
 
 _LIBRARY = None
 _COMPILE_LOCK = threading.Lock()
+_DRAW_CHUNK = 64
 
 
 def native_handoff_reserve(remaining_seconds, table_count):
@@ -92,22 +96,31 @@ def _library():
         lib.hunl_combined_add_plan.restype = integer
         lib.hunl_combined_run.argtypes = [ptr, ptr, integer, integer, ctypes.c_double, ptr, integer, integer]
         lib.hunl_combined_run.restype = integer
+        lib.hunl_combined_set_sampled.argtypes = [ptr]
+        lib.hunl_combined_set_sampled.restype = integer
+        lib.hunl_combined_run_sampled.argtypes = [ptr, ptr, integer, ctypes.c_double, ptr, integer, integer]
+        lib.hunl_combined_run_sampled.restype = integer
+        lib.hunl_combined_table_state.argtypes = [ptr, ptr, ctypes.c_size_t]
+        lib.hunl_combined_table_state.restype = None
         lib.hunl_combined_stats.argtypes = [ptr] * 4 + [ctypes.c_size_t]
         lib.hunl_combined_stats.restype = None
         _LIBRARY = lib
         return lib
 
 
-def warmup_compiled():
+def warmup_compiled(*, batch_size=48):
     """Compile before the decision clock; no fallback to a different algorithm."""
+    if type(batch_size) is not int or batch_size not in (1, 48):
+        raise ValueError("batch_size must be 1 or 48")
     _library()
-    return {"compiled_backend": "cpp17_combined_resident_full48",
+    return {"compiled_backend": "cpp17_combined_resident_full48" if batch_size == 48 else "cpp17_combined_resident_sampled",
             "source_sha256": _source_hash(), "native_dependencies": [p.name for p in _sources()],
             "architecture": os.uname().machine,
             "compiler": shutil.which(os.environ.get("CXX", "c++")),
-            "parallelism": "adaptive public-node/private-hand tiles on one persistent team; native full-sweep loop",
-            "max_threads": 16, "public_cards_per_turn_sweep": 48,
-            "commit": "one global live/staging bank flip; no learning-table copies"}
+            "parallelism": "adaptive public-node/private-hand tiles on one persistent team; native full-sweep loop" if batch_size == 48 else "adaptive public-node/private-hand tiles on one persistent team; native sampled-round loop",
+            "max_threads": 16, "public_cards_per_turn_sweep": batch_size,
+            "supported_turn_batch_sizes": [1, 48],
+            "commit": "one global live/staging bank flip; no learning-table copies" if batch_size == 48 else "touched tables flip live/staging banks after both seats finish; no learning-table copies"}
 
 
 class _NativeOwner:
@@ -145,11 +158,12 @@ class CombinedRangeSearch(ParallelRangeSearch):
         if type(threads) is not int or not 1 <= threads <= 16:
             raise ValueError("threads must be an integer between 1 and 16")
         if type(batch_size) is not int or batch_size not in (1, 48):
-            raise ValueError("Combined search requires batch_size=48 on turn and 1 on river")
+            raise ValueError("Combined search requires batch_size=1 or 48 on turn and 1 on river")
         self._native_owner = None
         self._resident_bytes = 0
         self._native_tables = []
         self._native_views = []
+        self._native_table_state = np.empty((0, 3), dtype=np.uint64)
         self._synchronized_signature = None
         self._native_sync_seconds = 0.
         self._native_sync_passes = 0
@@ -171,9 +185,7 @@ class CombinedRangeSearch(ParallelRangeSearch):
                          max_memory_bytes=max_memory_bytes, shared_cache=shared_cache)
         try:
             self.threads = threads
-            if self.street == 2 and batch_size != 48:
-                raise ValueError("Combined turn search must enumerate all 48 public rivers")
-            self.batch_size = 48 if self.street == 2 else 1
+            self.batch_size = batch_size if self.street == 2 else 1
             self._canonical_cards = np.asarray(sorted(self.board_counts) if self.street == 2 else [52], dtype=np.int32)
             self._fixed_reserve = (32 + 10 * threads) * 1024**2
             self._admit(3 * len(HANDS) * 8 + 65536)
@@ -183,6 +195,9 @@ class CombinedRangeSearch(ParallelRangeSearch):
             if not handle:
                 raise RuntimeError("Unable to create resident native solver")
             self._native_owner = _NativeOwner(self.native_library, handle)
+            if self.street == 2 and self.batch_size == 1:
+                if self.native_library.hunl_combined_set_sampled(handle):
+                    raise RuntimeError("Unable to configure sampled resident solver")
             self._refresh_native()
             self._admit(0)
         except BaseException:
@@ -211,12 +226,21 @@ class CombinedRangeSearch(ParallelRangeSearch):
         started = time.monotonic()
         self.iterations = rounds
         average_rounds = max(0, rounds-self.average_delay)
-        # Every registered table participates in each completed full sweep or
-        # alternating river round. Reuse the two pre-created view pairs; avoid
-        # thousands of ndarray allocations at the final decision deadline.
-        for node, banks in zip(self._native_tables, self._native_views):
-            node.regrets, node.strategy_sum = banks[bank]
-            node.sweeps, node.average_sweeps = rounds, average_rounds
+        # A sampled update touches only its public board. Keep each table's
+        # independent bank and counters; full sweeps retain global publication.
+        # Both modes select existing NumPy views without learning-table copies.
+        if self.street == 2 and self.batch_size == 1:
+            if len(self._native_table_state) != len(self._native_tables):
+                self._native_table_state = np.empty((len(self._native_tables), 3), dtype=np.uint64)
+            self.native_library.hunl_combined_table_state(self._handle,
+                self._native_table_state.ctypes.data, len(self._native_tables))
+            for node, banks, row in zip(self._native_tables, self._native_views, self._native_table_state):
+                node.regrets, node.strategy_sum = banks[int(row[0])]
+                node.sweeps, node.average_sweeps = int(row[1]), int(row[2])
+        else:
+            for node, banks in zip(self._native_tables, self._native_views):
+                node.regrets, node.strategy_sum = banks[bank]
+                node.sweeps, node.average_sweeps = rounds, average_rounds
         if self.street == 2:
             self.board_counts = {card: int(self._resident_boards[card]) for card in self.board_counts}
             self.sample_draw_counts = dict(self.board_counts)
@@ -282,7 +306,7 @@ class CombinedRangeSearch(ParallelRangeSearch):
             self.tree_preparation_seconds += time.monotonic() - started
         self._admit(0)
 
-    def _run_native(self, iterations):
+    def _run_native(self, iterations, cards=None):
         """Return status and completed full rounds; publish no partial sweep."""
         self._check()
         remaining = max(0., self.deadline-time.monotonic()) if self.deadline is not None else 86400.
@@ -292,14 +316,53 @@ class CombinedRangeSearch(ParallelRangeSearch):
         self._native_calls += 1
         started = time.monotonic()
         try:
-            status = self.native_library.hunl_combined_run(
-                self._handle, self._canonical_cards.ctypes.data, len(self._canonical_cards),
-                iterations, seconds, self._round_result.ctypes.data,
-                self._abort_after_seat, self._abort_after_card)
+            if cards is None:
+                status = self.native_library.hunl_combined_run(
+                    self._handle, self._canonical_cards.ctypes.data, len(self._canonical_cards),
+                    iterations, seconds, self._round_result.ctypes.data,
+                    self._abort_after_seat, self._abort_after_card)
+            else:
+                status = self.native_library.hunl_combined_run_sampled(
+                    self._handle, cards.ctypes.data, len(cards), seconds,
+                    self._round_result.ctypes.data, self._abort_after_seat, self._abort_after_card)
             return status, int(self._round_result[0]), int(self._round_result[1])
         finally:
             self.traversal_seconds += time.monotonic() - started
             self._refresh_native(synchronize=True)
+
+    def _advance_sampled(self, iterations):
+        """Consume precisely the original NumPy stream for committed rounds.
+
+        Missing boards are prepared lazily. Cancelled rounds restore the chance
+        stream, so resuming is identical to uninterrupted single-card updates.
+        """
+        completed = 0
+        while completed < iterations:
+            self._check()
+            count = min(iterations-completed, _DRAW_CHUNK)
+            rng = copy.deepcopy(self.rng.bit_generator.state)
+            self._admit(count*4)
+            cards = np.asarray([int(self.rng.choice(tuple(self.board_counts)))
+                                for _ in range(count)], dtype=np.int32)
+            offset = 0
+            try:
+                while offset < count:
+                    status, done, missing = self._run_native(count-offset, cards[offset:])
+                    offset += done
+                    completed += done
+                    if status == 3:
+                        self._register(missing)
+                    elif status == 1:
+                        raise SearchBudgetExpired()
+                    elif status == 4:
+                        raise FloatingPointError("Nonfinite native staged update")
+                    elif status:
+                        raise RuntimeError("Combined sampled native learning failed")
+            finally:
+                if offset != count:
+                    self.rng.bit_generator.state = rng
+                    for _ in range(offset):
+                        self.rng.choice(tuple(self.board_counts))
 
     def advance(self, iterations, deadline=None):
         if type(iterations) is not int or iterations < 0 or iterations > 2**31 - 1:
@@ -312,6 +375,9 @@ class CombinedRangeSearch(ParallelRangeSearch):
         if not iterations:
             return self.diagnostics()
         try:
+            if self.street == 2 and self.batch_size == 1:
+                self._advance_sampled(iterations)
+                return self.diagnostics()
             # All public plans belong to every turn update. Build once before
             # native learning; deadlines and memory admission cover setup too.
             for card in self._canonical_cards:
@@ -378,6 +444,23 @@ class CombinedRangeSearch(ParallelRangeSearch):
             "reduction_order": "ascending public card; both seats frozen; mean over 48",
             "coverage_unit": "completed full 48-card frozen-profile rounds" if self.street == 2 else "complete alternating CFR+ rounds",
             "memory_accounting": "Python tables plus native resident capacity plus conservative thread/object reserves"})
+        if self.street == 2 and self.batch_size == 1:
+            result.update({
+                "solver": "combined_sampled_linear_cfr",
+                "compiled_backend": "cpp17_combined_resident_sampled",
+                "native_live_bank": "independent table banks",
+                "completed_full_sweeps": 0,
+                "completed_sampled_rounds": self.iterations,
+                "completed_card_evaluations": self.iterations,
+                "completed_seat_evaluations": 2*self.iterations,
+                "full_sweep_attempts": 0,
+                "sampled_round_attempts": int(self._resident_stats[13]),
+                "aborted_full_sweeps": 0,
+                "aborted_sampled_rounds": max(0, int(self._resident_stats[13])-self.iterations),
+                "staging_storage": "resident alternate table banks; touched tables publish after both seats finish",
+                "reduction_order": "one uniformly sampled public river with replacement; both seats frozen",
+                "coverage_unit": "completed single-card frozen-profile rounds",
+            })
         return result
 
 
@@ -520,3 +603,89 @@ def verify_backend():
             'absolute_tolerance': 2e-9, 'relative_tolerance': 2e-11,
             'admission_reference': direct, 'fixed_work_timings': timings,
             'qualification': 'numerical fixtures only; allocation qualification uses loaded P368 separately'}
+
+
+def verify_sampled_backend():
+    """Verify the shared engine's sampled mode against the established solver.
+
+    Fixed seeds establish identical draws with replacement, table-specific
+    counters, delayed averaging and root policies. Cancellation must leave both
+    learning and NumPy's chance stream at the last fully committed update.
+    """
+    from .game import load_hunl_game
+    from .modicum import BlueprintOracle
+    from .throughput_range_search import ThroughputRangeSearch
+
+    class Prior:
+        def action_probabilities_from_view(self, view):
+            legal = [i for i, flag in enumerate(view.legal_mask) if flag]
+            weights = np.asarray([7. if i == 1 else 1. for i in legal])
+            return dict(zip(legal, weights/weights.sum()))
+
+    current = load_hunl_game().new_initial_state()
+    for card in (48, 49, 0, 1):
+        current.apply_native_action(card)
+    board = iter((12, 17, 22, 27))
+    while len(current._cards) < 8:
+        current.apply_native_action(next(board)) if current.is_chance_node() else current.apply_action(1)
+    reach = np.vstack((np.linspace(.2, 1.2, len(HANDS)), np.linspace(1.3, .3, len(HANDS))))
+    maximum, checks = 0., []
+
+    def same(candidate, reference):
+        nonlocal maximum
+        if (candidate.iterations != reference.iterations
+                or candidate.nodes.keys() != reference.nodes.keys()
+                or candidate.board_counts != reference.board_counts
+                or candidate.rng.bit_generator.state != reference.rng.bit_generator.state):
+            raise AssertionError('Sampled resident coverage/chance stream differs')
+        for key, node in candidate.nodes.items():
+            other = reference.nodes[key]
+            if (node.sweeps, node.average_sweeps) != (other.sweeps, other.average_sweeps):
+                raise AssertionError('Sampled resident per-table counters differ')
+            for a, b in ((node.regrets, other.regrets), (node.strategy_sum, other.strategy_sum)):
+                maximum = max(maximum, float(np.max(np.abs(a-b))))
+                np.testing.assert_allclose(a, b, atol=1e-8, rtol=2e-11)
+        np.testing.assert_allclose(candidate.root_policy(), reference.root_policy(), atol=2e-11, rtol=2e-11)
+
+    for threads in (1, 8):
+        options = dict(seed=17, max_raises=1, threads=threads, batch_size=1, average_delay=2)
+        candidate = CombinedRangeSearch(current.get_game(), current, reach, BlueprintOracle(Prior(), 50000), **options)
+        reference = ThroughputRangeSearch(current.get_game(), current, reach, BlueprintOracle(Prior(), 50000), **options)
+        try:
+            for rounds in (1, 2, 4):
+                candidate.advance(rounds)
+                reference.advance(rounds)
+                same(candidate, reference)
+            checks.append(f'threads_{threads}_sampled_tables_counters_policy_rng')
+            for abort_seat, abort_card in ((0, -1), (1, -1), (-1, 48)):
+                snapshots = {key: (node.regrets.copy(), node.strategy_sum.copy(),
+                                   node.sweeps, node.average_sweeps)
+                             for key, node in candidate.nodes.items()}
+                previous_rng = copy.deepcopy(candidate.rng.bit_generator.state)
+                candidate._abort_after_seat, candidate._abort_after_card = abort_seat, abort_card
+                result = candidate.advance(65)
+                if result['stopped_reason'] != 'deadline' or candidate.iterations != reference.iterations:
+                    raise AssertionError('Cancelled sampled update was committed')
+                if candidate.rng.bit_generator.state != previous_rng:
+                    raise AssertionError('Cancelled sampled update consumed chance randomness')
+                for key, (regrets, sums, sweeps, averages) in snapshots.items():
+                    node = candidate.nodes[key]
+                    np.testing.assert_array_equal(node.regrets, regrets)
+                    np.testing.assert_array_equal(node.strategy_sum, sums)
+                    if (node.sweeps, node.average_sweeps) != (sweeps, averages):
+                        raise AssertionError('Cancelled sampled update changed counters')
+                candidate._abort_after_seat = candidate._abort_after_card = -1
+            candidate.advance(65)
+            reference.advance(65)
+            same(candidate, reference)
+            if not any(0 < n.sweeps < candidate.iterations for n in candidate.nodes.values()):
+                raise AssertionError('Fixture did not exercise uneven table coverage')
+            checks.append(f'threads_{threads}_cancelled_seats_staging_rng_rollback_and_resumed_chunk')
+        finally:
+            candidate.close()
+            reference.close()
+    return {'status': 'VERIFIED', 'checks': checks,
+            'maximum_absolute_error': maximum, 'absolute_tolerance': 1e-8,
+            'relative_tolerance': 2e-11,
+            'reference': 'ThroughputRangeSearch, identical seed and sampled card schedule',
+            'qualification': 'fixed-work numerical and cancellation checks; no game scores'}

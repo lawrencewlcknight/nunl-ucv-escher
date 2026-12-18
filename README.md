@@ -431,3 +431,13 @@ the existing GTO secret remains in its explicitly configured Secret Manager
 project. Preparation is offline, and submission is explicit. Use a fresh revision-2
 parallel bundle; previous serial launch plans are rejected. The provisional
 12–24-hour runtime estimate does not replace the 96-hour benchmark/100-hour task caps.
+
+### Isolate river sweep within the P368 throughput solver
+
+The [twelve-hour sweep-isolation experiment](docs/p368_sweep_isolation.md)
+compares the same P368 compiled throughput solver with one sampled public river
+per turn update against coordinated full-river sweeps. It uses one
+`c4-standard-24`, 60-second decisions and fresh seat-swapped duplicate pairs,
+with no pilot. The twelve-hour play clock starts after setup and worker
+initialisation; summary and publication follow. Preparation is offline and
+submission is explicit.

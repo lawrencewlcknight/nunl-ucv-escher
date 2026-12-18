@@ -109,17 +109,21 @@ struct Table {
   int64_t size;
   Vec data; // default, bank A regret/sum, profile, bank B regret/sum
   int *live_bank;
+  bool *sampled_mode;
+  int local_bank=0;
+  uint64_t sweeps=0,average_sweeps=0;
   uint64_t accumulated_epoch=0,profile_epoch=0;
-  Table(int h,int a,int p,const double *d,const double *r,const double *s,int *bank):
-    H(h),A(a),actor(p),size(int64_t(h)*a),data(6*size,0.),live_bank(bank) {
+  Table(int h,int a,int p,const double *d,const double *r,const double *s,int *bank,bool *sampled):
+    H(h),A(a),actor(p),size(int64_t(h)*a),data(6*size,0.),live_bank(bank),sampled_mode(sampled) {
     std::copy(d,d+size,def());std::copy(r,r+size,regret());std::copy(s,s+size,sum());
   }
   double *def(){return data.data();}
-  double *regret(){return data.data()+(*live_bank?4:1)*size;}
-  double *sum(){return data.data()+(*live_bank?5:2)*size;}
+  int bank()const{return *sampled_mode?local_bank:*live_bank;}
+  double *regret(){return data.data()+(bank()?4:1)*size;}
+  double *sum(){return data.data()+(bank()?5:2)*size;}
   double *sigma(){return data.data()+3*size;}
-  double *staged_regret(){return data.data()+(*live_bank?1:4)*size;}
-  double *staged_sum(){return data.data()+(*live_bank?2:5)*size;}
+  double *staged_regret(){return data.data()+(bank()?1:4)*size;}
+  double *staged_sum(){return data.data()+(bank()?2:5)*size;}
   void match(int begin,int end,bool provisional) {
     auto r=provisional?staged_regret():regret();auto p=sigma();
     for(int i=begin;i<end;++i) {
@@ -138,10 +142,11 @@ struct Plan {
   int N,H,depths;
   std::vector<Table*> table; // public node -> shared information-set table
   std::vector<Table*> decisions;
+  std::vector<Tile> staging;
   std::vector<std::vector<Tile>> forward,backward;
   std::vector<uint64_t> forward_work,backward_work;
   uint64_t bytes()const {
-    uint64_t n=sizeof(*this)+table.capacity()*sizeof(Table*)+decisions.capacity()*sizeof(Table*);
+    uint64_t n=sizeof(*this)+table.capacity()*sizeof(Table*)+decisions.capacity()*sizeof(Table*)+staging.capacity()*sizeof(Tile);
     n+=(forward.capacity()+backward.capacity())*sizeof(std::vector<Tile>);
     n+=(forward_work.capacity()+backward_work.capacity())*sizeof(uint64_t);
     for(auto &v:forward)n+=v.capacity()*sizeof(Tile);
@@ -152,6 +157,7 @@ struct Plan {
 struct Engine {
   Pool pool;
   int H,street,average_delay,live_bank=0;
+  bool sampled_mode=false;
   Vec root_own,root_reach,workspace,chance;
   std::vector<std::unique_ptr<Table>> tables;
   std::unique_ptr<Plan> plans[53];
@@ -180,7 +186,7 @@ struct Engine {
   int add_table(int A,int actor,const double *d,const double *r,const double *s) {
     // Allocate all potentially failing storage before publishing the table.
     // A failed registration must not leave an untracked native table behind.
-    auto table=std::make_unique<Table>(H,A,actor,d,r,s,&live_bank);
+    auto table=std::make_unique<Table>(H,A,actor,d,r,s,&live_bank,&sampled_mode);
     const size_t tiles=(H+511)/512;
     if(staging_tiles.size()+tiles>staging_tiles.capacity())
       staging_tiles.reserve(std::max(staging_tiles.size()+tiles,staging_tiles.capacity()*2));
@@ -203,6 +209,7 @@ struct Engine {
     for(int i=0;i<N;++i)if(nodes[8*i]==1) {
       if(ids[i]<0 || size_t(ids[i])>=tables.size())throw std::invalid_argument("unknown table");
       p->table[i]=tables[ids[i]].get();p->decisions.push_back(p->table[i]);
+      for(int begin=0;begin<H;begin+=512)p->staging.push_back({i,begin,std::min(H,begin+512)});
     }
     for(int d=0;d<depths;++d) {
       int count=starts[d+1]-starts[d];
@@ -300,7 +307,8 @@ struct Engine {
           // Reduce in ascending public-card order against one frozen profile.
           // First contribution overwrites stale staging after any cancelled
           // attempt. A table shared across cards is reduced, never updated.
-          double rd=delta/48.,sa=average/48.;
+          double divisor=sampled_mode?1.:48.;
+          double rd=delta/divisor,sa=average/divisor;
           if(tab->accumulated_epoch==attempts) {
             rd+=tab->staged_regret()[j];sa+=tab->staged_sum()[j];
           }
@@ -355,12 +363,64 @@ struct Engine {
     });
     staging_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count();
   }
+  void stage_sampled_turn() {
+    // Only tables belonging to the sampled public board participated. Reuse
+    // that plan's coalesced tiles rather than copying or scanning other boards.
+    auto started=std::chrono::steady_clock::now();
+    pool.each(int(plan->staging.size()),[&](int index){
+      check();auto tile=plan->staging[index];auto tab=plan->table[tile.node];
+      if(tab->accumulated_epoch!=attempts)throw std::runtime_error("incomplete sampled update");
+      for(int i=tile.begin;i<tile.end;++i)for(int a=0;a<tab->A;++a) {
+        int64_t j=int64_t(i)*tab->A+a;
+        volatile double rd=double(t)*tab->staged_regret()[j];
+        volatile double sa=double(weight)*tab->staged_sum()[j];
+        double r=tab->regret()[j]+rd,s=tab->sum()[j]+sa;
+        if(!std::isfinite(r)||!std::isfinite(s))throw Nonfinite();
+        tab->staged_regret()[j]=r;tab->staged_sum()[j]=s;
+      }
+    });
+    staging_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count();
+  }
+  int run_sampled(const int32_t *cards,int count,double seconds,int64_t *result,
+                  int abort_after_seat,int abort_after_card) {
+    end=std::chrono::steady_clock::now()+std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(std::max(0.,seconds)));
+    result[0]=0;result[1]=-1;
+    try {
+      if(!sampled_mode||street!=2)throw std::invalid_argument("not sampled turn mode");
+      for(int i=0;i<count;++i) {
+        check();int card=cards[i];
+        if(card<0||card>=52)throw std::invalid_argument("invalid sampled card");
+        if(!plans[card]){result[1]=card;return 3;}
+        ++attempts;t=rounds+1;weight=t>uint64_t(average_delay)?t-average_delay:0;
+        plan=plans[card].get();++card_started;
+        walk(0);if(abort_after_seat==0)throw Expired();
+        walk(1);if(abort_after_seat==1)throw Expired();++card_finished;
+        if(abort_after_card==0)throw Expired();
+        stage_sampled_turn();
+        if(abort_after_card==48)throw Expired();
+        check();
+        // All traversal work is joined. There is no throwing operation within
+        // this publication: flip only touched table banks, retaining every
+        // unvisited board's previous tables and per-table averaging counters.
+        auto commit_start=std::chrono::steady_clock::now();
+        for(auto tab:plan->decisions) {
+          tab->local_bank=1-tab->local_bank;++tab->sweeps;
+          if(weight)++tab->average_sweeps;
+        }
+        ++rounds;++boards[card];++result[0];
+        commit_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-commit_start).count();
+      }
+      return 0;
+    }catch(const Expired&){return 1;}catch(const Nonfinite&){return 4;}catch(...){return 2;}
+  }
   int run(const int32_t *cards,int card_count,int count,double seconds,int64_t *result,
           int abort_after_seat,int abort_after_card) {
     end=std::chrono::steady_clock::now()+std::chrono::duration_cast<std::chrono::steady_clock::duration>(
       std::chrono::duration<double>(std::max(0.,seconds)));
     result[0]=0;result[1]=-1;
     try {
+      if(sampled_mode)throw std::invalid_argument("sampled mode requires sampled run entry point");
       if(card_count!=(street==2?48:1))throw std::invalid_argument("incomplete public enumeration");
       for(int j=0;j<card_count;++j) {
         check();int card=cards[j];
@@ -397,6 +457,11 @@ void *hunl_combined_create(int threads,int H,int street,int delay,const double *
 }
 void hunl_combined_destroy(void *handle){delete static_cast<combined::Engine*>(handle);}
 void hunl_combined_shutdown(void *handle){static_cast<combined::Engine*>(handle)->pool.shutdown();}
+int hunl_combined_set_sampled(void *handle) {
+  auto e=static_cast<combined::Engine*>(handle);
+  if(e->street!=2||e->rounds||!e->tables.empty())return 2;
+  e->sampled_mode=true;return 0;
+}
 int hunl_combined_add_table(void *handle,int actions,int actor,const double *d,const double *r,const double *s) {
   try{return static_cast<combined::Engine*>(handle)->add_table(actions,actor,d,r,s);}catch(...){return -1;}
 }
@@ -412,6 +477,18 @@ int hunl_combined_add_plan(void *handle,int card,const int64_t *nodes,const int3
 int hunl_combined_run(void *handle,const int32_t *cards,int card_count,int count,double seconds,int64_t *out,int abort_after_seat,int abort_after_card) {
   return static_cast<combined::Engine*>(handle)->run(cards,card_count,count,seconds,out,abort_after_seat,abort_after_card);
 }
+int hunl_combined_run_sampled(void *handle,const int32_t *cards,int count,double seconds,int64_t *out,int abort_after_seat,int abort_after_card) {
+  return static_cast<combined::Engine*>(handle)->run_sampled(cards,count,seconds,out,abort_after_seat,abort_after_card);
+}
+void hunl_combined_table_state(void *handle,uint64_t *out,size_t capacity) {
+  auto e=static_cast<combined::Engine*>(handle);
+  for(size_t i=0;i<std::min(e->tables.size(),capacity);++i) {
+    auto tab=e->tables[i].get();out[3*i]=tab->bank();
+    out[3*i+1]=e->sampled_mode?tab->sweeps:e->rounds;
+    out[3*i+2]=e->sampled_mode?tab->average_sweeps:
+      (e->rounds>uint64_t(e->average_delay)?e->rounds-e->average_delay:0);
+  }
+}
 void hunl_combined_stats(void *handle,uint64_t *out,uint64_t *boards,uint64_t *sweeps,size_t sweep_capacity) {
   auto e=static_cast<combined::Engine*>(handle);
   out[0]=e->rounds;out[1]=e->pool.peak.load();out[2]=e->pool.jobs.load();out[3]=e->bytes();
@@ -421,6 +498,10 @@ void hunl_combined_stats(void *handle,uint64_t *out,uint64_t *boards,uint64_t *s
   out[14]=e->card_started;out[15]=e->card_finished;out[16]=e->seat_finished;
   out[17]=e->pool.local_calls.load();
   if(boards)std::copy(e->boards,e->boards+53,boards);
-  if(sweeps)for(size_t i=0;i<std::min(e->tables.size(),sweep_capacity);++i){sweeps[2*i]=e->rounds;sweeps[2*i+1]=e->rounds>uint64_t(e->average_delay)?e->rounds-e->average_delay:0;}
+  if(sweeps)for(size_t i=0;i<std::min(e->tables.size(),sweep_capacity);++i){
+    sweeps[2*i]=e->sampled_mode?e->tables[i]->sweeps:e->rounds;
+    sweeps[2*i+1]=e->sampled_mode?e->tables[i]->average_sweeps:
+      (e->rounds>uint64_t(e->average_delay)?e->rounds-e->average_delay:0);
+  }
 }
 }
