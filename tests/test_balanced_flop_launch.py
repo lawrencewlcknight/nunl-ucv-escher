@@ -1,0 +1,189 @@
+"""Offline immutable preparation and explicit, create-only bounded submission."""
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.fixture
+def launcher(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "tools"))
+    spec = importlib.util.spec_from_file_location("balanced_flop_launcher", root / "tools/launch_balanced_flop_search.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_offline_bundle_pins_fresh_study_and_exact_resources(tmp_path, monkeypatch, launcher):
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("Preparation must remain offline"))
+    root = tmp_path / "bundle"
+    plan = launcher.build_bundle(root)
+    assert launcher.validate_prepared(root) == plan
+    assert plan["job_name"] == "hunl-p368-balanced-flop-search-20261218"
+    assert plan["project"] == "praxis-citron-391817" and plan["region"] == "us-central1"
+    assert plan["evaluation_design"] == dict(workers=2, threads=12, pilot_groups=0,
+        main_groups=500, seed=20261220, alpha=.05)
+    assert plan["total_hands"] == 1000 and not plan["historical_results_pooled"]
+    assert plan["common_late_iteration_ceiling"] == 1048576
+    assert plan["previous_parallel_late_iteration_ceiling"] == 65536
+    assert plan["configurations"]["balanced_flop"]["early_buckets"] == 16
+    assert plan["configurations"]["parallel"]["early_buckets"] == 128
+    for key, value in plan["configurations"]["parallel"].items():
+        if key != "early_buckets":
+            assert plan["configurations"]["balanced_flop"][key] == value
+    assert plan["native_verification_required"] == ["parallel", "flop", "balanced_rollouts"]
+    assert plan["runtime_estimate_hours"] is None
+    assert not any(plan[key] for key in ("automatic_launch", "automatic_extension", "automatic_monitor"))
+    assert plan["plan_sha256"] == launcher.plan_digest(plan)
+    assert plan["source_sha256"] == launcher.digest(root / "source.tar.gz")
+    task_group, = json.loads((root / "job.json").read_text())["taskGroups"]
+    assert task_group["taskCount"] == task_group["parallelism"] == task_group["taskCountPerNode"] == 1
+    task = task_group["taskSpec"]
+    assert task["maxRunDuration"] == "64800s" and task["maxRetryCount"] == 0
+    assert task["computeResource"] == dict(cpuMilli=24000, memoryMib=84000)
+    job = json.loads((root / "job.json").read_text())
+    allocation = job["allocationPolicy"]
+    policy = allocation["instances"][0]["policy"]
+    assert policy["machineType"] == "c4-standard-24" and policy["bootDisk"]["sizeGb"] == 100
+    assert policy["provisioningModel"] == "STANDARD"
+    assert allocation["location"] == {"allowedLocations": ["regions/us-central1"]}
+    script = (root / "run.sh").read_text()
+    assert "hunl_escher.balanced_flop_cloud" in script
+    assert "hunl_escher.parallel_search_cloud " not in script
+    assert script.index("BALANCED_FLOP_TASK_STARTED_UNIX") < script.index("apt-get")
+    assert "timeout --signal=TERM --kill-after=15s 64785s /bin/bash" in script
+    assert "--workers 2 --threads 12 --task-max-seconds 64800" in script
+    assert "build-essential" in script and "DPkg::Lock::Timeout=600" in script
+    assert "OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1" in script
+    assert {"progress.json", "progress.jsonl", "batch-run.log", "P368.pkl", "pooled.jsonl"}.isdisjoint(plan["download_files"])
+    with tarfile.open(root / "source.tar.gz") as archive:
+        names = archive.getnames()
+    for name in ("flop_search.py", "flop_solver.py", "flop_kernel.cpp", "flop_search_preflight.py",
+                 "flop_search_evaluate.py", "flop_search_cloud.py", "parallel_kernel.cpp"):
+        assert "hunl_escher/" + name in names
+    assert not any(name.startswith("outputs/") or name.endswith((".pkl", ".so", ".dylib", ".env")) for name in names)
+
+
+def test_cpp_and_header_allowlist(tmp_path, launcher):
+    repository = tmp_path / "source"
+    repository.mkdir()
+    for name in ("pyproject.toml", "README.md"):
+        (repository / name).write_text("fixture")
+    package = repository / "hunl_escher"
+    package.mkdir()
+    allowed = ("kernel.cpp", "kernel.h", "kernel.hpp", "binding.py")
+    for name in (*allowed, "secret.env", "model.pkl", "built.so"):
+        (package / name).write_text("fixture")
+    archive = tmp_path / "source.tar.gz"
+    launcher.source_archive(repository, archive)
+    with tarfile.open(archive) as packed:
+        assert set(packed.getnames()) == {"pyproject.toml", "README.md", *("hunl_escher/" + name for name in allowed)}
+
+
+def test_preparation_without_site_packages_and_valid_shell(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run([sys.executable, "-S", str(root / "tools/launch_balanced_flop_search.py"),
+        "--output", str(tmp_path / "bundle")], check=True, capture_output=True, text=True)
+    subprocess.run(["bash", "-n", str(tmp_path / "bundle/run.sh")], check=True)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("total_hands", 4000), ("task_max_seconds", 43200), ("workers", 4),
+    ("native_threads_per_worker", 8), ("memory_mib", 200000), ("max_retry_count", 1),
+    ("decision_soft_limit_seconds", 75), ("decision_watchdog_seconds", 90),
+    ("expected_policy_sha256", "0" * 64), ("historical_results_pooled", True),
+    ("common_late_iteration_ceiling", 65536), ("project", "other-project"),
+])
+def test_modified_fixed_contract_fails_before_cloud(tmp_path, monkeypatch, launcher, field, value):
+    root = tmp_path / "bundle"
+    plan = launcher.build_bundle(root)
+    plan[field] = value
+    plan["plan_sha256"] = launcher.plan_digest(plan)
+    (root / "launch.json").write_text(json.dumps(plan))
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("Invalid plan called cloud"))
+    with pytest.raises(ValueError, match="pinned fresh 1000-hand"):
+        launcher.submit_prepared(root)
+
+
+@pytest.mark.parametrize("filename", ["source.tar.gz", "job.json", "run.sh", "launch.json"])
+def test_changed_prepared_files_fail_before_cloud(tmp_path, monkeypatch, launcher, filename):
+    root = tmp_path / "bundle"
+    launcher.build_bundle(root)
+    if filename == "launch.json":
+        plan = json.loads((root / filename).read_text())
+        plan["cleanup"] += "changed"
+        (root / filename).write_text(json.dumps(plan))
+    else:
+        with (root / filename).open("ab") as handle:
+            handle.write(b"changed")
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("Changed bundle called cloud"))
+    with pytest.raises(ValueError, match="changed|differs"):
+        launcher.submit_prepared(root)
+
+
+def test_source_archive_requires_candidate_and_control_kernels(tmp_path, launcher):
+    archive = tmp_path / "incomplete.tar.gz"
+    with tarfile.open(archive, "w:gz"):
+        pass
+    with pytest.raises(ValueError, match="missing balanced-flop"):
+        launcher.verify_source_archive(archive)
+
+
+@pytest.mark.parametrize("run", ["hunl-p368-parallel-advanced-search-20261216", "hunl-p368-parallel-advanced-4000-20261216"])
+def test_protected_prior_run_rejected_without_local_mutation(tmp_path, launcher, run):
+    with pytest.raises(ValueError, match="protected prior"):
+        launcher.build_bundle(tmp_path / "bundle", run_name=run)
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_existing_local_bundle_is_never_overwritten(tmp_path, launcher):
+    root = tmp_path / "bundle"
+    launcher.build_bundle(root)
+    before = (root / "launch.json").read_bytes()
+    with pytest.raises(FileExistsError):
+        launcher.build_bundle(root)
+    assert (root / "launch.json").read_bytes() == before
+
+
+def test_staging_is_generation_pinned_and_create_only(tmp_path, launcher):
+    plan = launcher.build_bundle(tmp_path / "bundle")
+    commands = launcher.submission_commands(tmp_path / "bundle", plan)
+    assert commands[-1][:4] == ["gcloud", "batch", "jobs", "submit"]
+    assert all(command[:4] == ["gcloud", "storage", "cp", "--if-generation-match=0"] for command in commands[:-1])
+    for command, (name, record) in zip(commands[1:4], launcher.SOURCE_OBJECTS.items()):
+        assert command[4] == plan["source_uri"] + "/" + name + "#" + record["generation"]
+        assert command[5] == plan["uri"] + "/inputs/" + name
+    assert all(command[-1].startswith(plan["uri"] + "/") for command in commands[:-1])
+
+
+def test_duplicate_job_fails_before_staging(tmp_path, monkeypatch, launcher):
+    root = tmp_path / "bundle"
+    plan = launcher.build_bundle(root)
+    monkeypatch.setattr(launcher, "verify_remote_manifest", lambda plan: None)
+    calls = []
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(stdout=json.dumps([{"name": "projects/p/jobs/" + plan["job_name"]}]))
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    with pytest.raises(ValueError, match="already exists"):
+        launcher.submit_prepared(root)
+    assert len(calls) == 1 and calls[0][:4] == ["gcloud", "batch", "jobs", "list"]
+
+
+def test_remote_manifest_and_existing_prefix_fail_closed(tmp_path, monkeypatch, launcher):
+    plan = launcher.build_bundle(tmp_path / "bundle")
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=b"wrong manifest"))
+    with pytest.raises(ValueError, match="differs from pinned"):
+        launcher.verify_remote_manifest(plan)
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout="existing", stderr=""))
+    with pytest.raises(ValueError, match="already contains"):
+        launcher.verify_empty_prefix(plan)
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="Access denied"))
+    with pytest.raises(RuntimeError, match="Cannot verify"):
+        launcher.verify_empty_prefix(plan)

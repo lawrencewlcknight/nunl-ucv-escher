@@ -34,7 +34,7 @@ from .search_cfr import SearchBudgetExpired
 
 _LIBRARY = None
 _COMPILE_LOCK = threading.Lock()
-BACKEND_REVISION = 1
+BACKEND_REVISION = 3
 
 
 def _library():
@@ -64,7 +64,7 @@ def _library():
                     os.unlink(temporary)
         lib = ctypes.CDLL(str(target))
         pointer, integer = ctypes.c_void_p, ctypes.c_int
-        lib.hunl_flop_create.argtypes = [integer, integer, integer, ctypes.c_double, pointer, pointer,
+        lib.hunl_flop_create.argtypes = [integer, integer, integer, ctypes.c_double, ctypes.c_double, pointer, pointer,
             integer, pointer, integer, pointer, pointer, pointer, ctypes.c_uint64]
         lib.hunl_flop_create.restype = pointer
         lib.hunl_flop_destroy.argtypes = [pointer]
@@ -81,6 +81,8 @@ def _library():
         lib.hunl_flop_snapshot.restype = None
         lib.hunl_flop_stats.argtypes = [pointer, pointer]
         lib.hunl_flop_stats.restype = None
+        lib.hunl_flop_support.argtypes = [pointer, integer] + [pointer] * 4
+        lib.hunl_flop_support.restype = None
         _LIBRARY = lib
         return lib
 
@@ -96,7 +98,8 @@ def warmup_compiled():
             'compiler': shutil.which(os.environ.get('CXX', 'c++')),
             'parallelism': 'persistent native team across frozen-profile private-deal samples',
             'averaging': 'linear minibatch weight; importance-weighted SIMPLE averages',
-            'regrets': 'ordinary sampled regrets; blueprint when positive regret mass is zero'}
+            'regrets': 'ordinary sampled regrets, or optional public virtual-action blueprint constraint; blueprint when positive regret mass is zero',
+            'supports_public_blueprint_constraint': True}
 
 
 def _integer(value, name, minimum=0, maximum=2**31 - 1):
@@ -139,9 +142,15 @@ class FlopSolver:
     priors may deliberately favor check/call; hidden continuation sampling stays
     uniform. Exact target/proposal factors correct ancestor values and
     descendant updates. These proposals do not change the target poker game.
+
+    Optional public_blueprint_floor constrains each public strategy to
+    beta*blueprint+(1-beta)*regret_matching. Correct virtual-action regrets
+    optimize this constrained abstract game; hidden choices are unrestricted.
+    Zero retains the original solver exactly.
     """
     def __init__(self, nodes, priors, *, buckets=128, threads=12, seed=0,
                  action_exploration=0., public_proposal_priors=None,
+                 public_blueprint_floor=0.,
                  max_memory_bytes=16 * 1024**3):
         self.buckets = _integer(buckets, 'buckets', 1, 4096)
         self.threads = _integer(threads, 'threads', 1, 256)
@@ -149,6 +158,9 @@ class FlopSolver:
         self.action_exploration = float(action_exploration)
         if not math.isfinite(self.action_exploration) or not 0. <= self.action_exploration <= 1.:
             raise ValueError('action_exploration must be finite and between zero and one')
+        self.public_blueprint_floor = float(public_blueprint_floor)
+        if not math.isfinite(self.public_blueprint_floor) or not 0. <= self.public_blueprint_floor < 1.:
+            raise ValueError('public_blueprint_floor must be finite and in [0,1)')
         self.rng = random.Random(_integer(seed, 'seed', 0, 2**64 - 1))
         self.nodes = [dict(node) for node in nodes]
         if not self.nodes or len(self.nodes) > 100000:
@@ -249,7 +261,7 @@ class FlopSolver:
         edges = np.ascontiguousarray(edges, dtype=np.int32)
         self.library = _library()
         self._handle = self.library.hunl_flop_create(len(self.nodes), self.buckets, self.threads,
-            self.action_exploration,
+            self.action_exploration, self.public_blueprint_floor,
             packed.ctypes.data, edges.ctypes.data, len(edges), constants.ctypes.data,
             len(counts), counts.ctypes.data, prior.ctypes.data, sampling_prior.ctypes.data,
             self.max_memory_bytes)
@@ -354,6 +366,29 @@ class FlopSolver:
     def continuation_counts(self, boundary, player):
         snapshot = self.continuation_snapshot(boundary, player)
         return {key: snapshot[key] for key in ('regret_updates', 'average_updates')}
+
+    def _support_table(self, table):
+        """Importance-weight ESS clustered by sampled private deal.
+
+        Repeated visits within one job count together. Correlation across
+        stratified deals and iterations means this is a support diagnostic,
+        not a confidence interval or convergence guarantee.
+        """
+        self._open()
+        arrays = [np.empty(self.buckets, dtype=np.float64) for _ in range(4)]
+        self.library.hunl_flop_support(self._handle, table, *[x.ctypes.data for x in arrays])
+        result = dict(zip(('regret_weight', 'regret_weight2', 'average_weight', 'average_weight2'), arrays))
+        for name in ('regret', 'average'):
+            weight, squares = result[name + '_weight'], result[name + '_weight2']
+            result[name + '_ess'] = np.divide(weight * weight, squares,
+                out=np.zeros_like(weight), where=squares > 0)
+        return result
+
+    def support(self, node_id):
+        return self._support_table(self._node_tables[node_id])
+
+    def continuation_support(self, boundary, player):
+        return self._support_table(self._continuation_tables[boundary, player])
 
     def diagnostics(self):
         if self._closed:

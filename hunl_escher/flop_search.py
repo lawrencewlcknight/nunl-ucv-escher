@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import math
 import random
 import time
+from typing import ClassVar
 
 import numpy as np
 
@@ -26,6 +27,7 @@ FLOP_SEARCH_REVISION = 1
 
 @dataclass(frozen=True)
 class FlopSearchConfig(ParallelSearchConfig):
+    FLOP_BUCKETS: ClassVar[int] = 128
     solver_threads: int = 12
     late_iterations: int = 1048576
     flop_samples_per_batch: int = 24
@@ -45,8 +47,8 @@ class FlopSearchConfig(ParallelSearchConfig):
                 raise ValueError(f'{name} must be a positive integer')
         if self.flop_samples_per_batch > 1024 or self.flop_max_nodes > 100000:
             raise ValueError('Flop allocation exceeds its bounded experiment limits')
-        if self.early_buckets != 128:
-            raise ValueError('This experiment fixes the flop abstraction at 128 buckets')
+        if self.early_buckets != self.FLOP_BUCKETS:
+            raise ValueError(f'This experiment fixes the flop abstraction at {self.FLOP_BUCKETS} buckets')
         for name in ('flop_action_exploration', 'flop_checkcall_proposal_mass'):
             if not math.isfinite(getattr(self, name)) or not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f'{name} must lie in [0,1]')

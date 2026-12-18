@@ -109,6 +109,7 @@ struct Entry {
 };
 struct Delta {
   Vec regret, average;
+  double regret_weight = 0., average_weight = 0.;
   uint64_t regret_visits = 0, average_visits = 0;
   explicit Delta(int actions): regret(actions, 0.), average(actions, 0.) {}
 };
@@ -129,7 +130,8 @@ struct Solver {
   double exploration;
   Pool pool;
   std::vector<int32_t> nodes, children;
-  Vec constants, prior, sampling_prior, regret, average, sigma;
+  Vec constants, prior, sampling_prior, regret, average, sigma, variable_sigma, table_floor;
+  Vec regret_weight, regret_weight2, average_weight, average_weight2;
   std::vector<Table> tables;
   std::vector<uint64_t> regret_visits, average_visits;
   std::vector<std::unique_ptr<Job>> pending;
@@ -141,7 +143,7 @@ struct Solver {
   bool staged = false;
   Clock::time_point end;
 
-  Solver(int n, int buckets, int threads, double action_exploration, const int32_t *packed,
+  Solver(int n, int buckets, int threads, double action_exploration, double blueprint_floor, const int32_t *packed,
          const int32_t *edges, int edge_count, const double *values,
          int table_count, const int32_t *action_counts, const double *priors,
          const double *sampling_priors,
@@ -149,6 +151,7 @@ struct Solver {
          nodes(packed, packed + 8 * n), children(edges, edges + edge_count),
          constants(values, values + n), memory_limit(memory_bytes) {
     if (!std::isfinite(exploration) || exploration < 0. || exploration > 1.) throw Invalid();
+    if (!std::isfinite(blueprint_floor) || blueprint_floor < 0. || blueprint_floor >= 1.) throw Invalid();
     int64_t offset = 0;
     for (int i = 0; i < table_count; ++i) {
       int count = action_counts[i];
@@ -156,14 +159,21 @@ struct Solver {
       tables.push_back(Table{count, offset}); offset += int64_t(B) * count;
     }
     base_bytes = uint64_t(offset) * sizeof(double) * 10 +
-      uint64_t(table_count) * B * sizeof(uint64_t) * 6 +
+      uint64_t(table_count) * B * sizeof(uint64_t) * 14 +
       uint64_t(n) * 128 + uint64_t(threads) * 1024 * 1024;
     if (base_bytes > memory_limit) throw Capacity();
     prior.assign(priors, priors + offset);
     sampling_prior.assign(sampling_priors, sampling_priors + offset);
-    regret.assign(offset, 0.); average.assign(offset, 0.); sigma = prior;
+    regret.assign(offset, 0.); average.assign(offset, 0.); sigma = variable_sigma = prior;
+    table_floor.assign(table_count, 0.);
+    // Only public betting strategies are constrained. Hidden continuation
+    // choices retain their unrestricted original game.
+    for (int node = 0; node < N; ++node)
+      if (nodes[8 * node] == 0) table_floor[nodes[8 * node + 4]] = blueprint_floor;
     regret_visits.assign(int64_t(table_count) * B, 0);
     average_visits.assign(int64_t(table_count) * B, 0);
+    regret_weight.assign(int64_t(table_count) * B, 0.);
+    regret_weight2 = average_weight = average_weight2 = regret_weight;
     peak_bytes = base_bytes;
   }
   void deadline(double seconds) {
@@ -260,8 +270,11 @@ struct Solver {
       int64_t offset = table.offset + int64_t(bucket) * table.actions;
       double total = 0.;
       for (int a = 0; a < table.actions; ++a) total += std::max(0., regret[offset + a]);
-      for (int a = 0; a < table.actions; ++a)
-        sigma[offset + a] = total > 0 ? std::max(0., regret[offset + a]) / total : prior[offset + a];
+      double floor = table_floor[row / B];
+      for (int a = 0; a < table.actions; ++a) {
+        variable_sigma[offset + a] = total > 0 ? std::max(0., regret[offset + a]) / total : prior[offset + a];
+        sigma[offset + a] = floor * prior[offset + a] + (1. - floor) * variable_sigma[offset + a];
+      }
     });
     pending.reserve(count);
     for (int i = 0; i < count; ++i)
@@ -300,6 +313,7 @@ struct Solver {
         for (int a = 0; a < table.actions; ++a)
           update.average[a] += update_weight * policy[a];
         ++update.average_visits;
+        update.average_weight += update_weight;
       }
       return result;
     }
@@ -310,9 +324,16 @@ struct Solver {
     }
     if (update_weight > 0.) {
       auto &update = job.updates.at(int64_t(item.table) * B + item.bucket);
+      // Virtual action a plays floor*blueprint + (1-floor)*e_a. Regrets
+      // compare these virtual actions, while traversal, p/q and averages use
+      // the actual mixed behavior sigma. At floor=0 this is ordinary CFR.
+      double floor = table_floor[item.table], variable_value = 0.;
+      const double *variable = variable_sigma.data() + table.offset + int64_t(item.bucket) * table.actions;
+      for (int a = 0; a < table.actions; ++a) variable_value += variable[a] * outcomes[a];
       for (int a = 0; a < table.actions; ++a)
-        update.regret[a] += update_weight * (outcomes[a] - result);
+        update.regret[a] += update_weight * (1. - floor) * (outcomes[a] - variable_value);
       ++update.regret_visits;
+      update.regret_weight += update_weight;
     }
     return result;
   }
@@ -327,6 +348,7 @@ struct Solver {
     check();
     Vec next_regret = regret, next_average = average;
     auto next_regret_visits = regret_visits, next_average_visits = average_visits;
+    auto rw = regret_weight, rw2 = regret_weight2, aw = average_weight, aw2 = average_weight2;
     double scale = 1. / double(pending.size()), average_weight = double(rounds + 1);
     // Stable deal order makes the result independent of work scheduling.
     for (const auto &job: pending) {
@@ -341,6 +363,13 @@ struct Solver {
         }
         next_regret_visits[row] += delta.regret_visits;
         next_average_visits[row] += delta.average_visits;
+        // Cluster repeated hidden-choice visits by private-deal job: they are
+        // correlated and must not count as independent support. Exclude the
+        // deterministic linear averaging weight from this sampling ESS.
+        rw[row] += delta.regret_weight;
+        rw2[row] += delta.regret_weight * delta.regret_weight;
+        aw[row] += delta.average_weight;
+        aw2[row] += delta.average_weight * delta.average_weight;
       }
     }
     for (size_t i = 0; i < next_regret.size(); ++i) {
@@ -348,20 +377,28 @@ struct Solver {
       if (!std::isfinite(next_regret[i]) || !std::isfinite(next_average[i])) throw Invalid();
     }
     check();
+    for (size_t i = 0; i < rw.size(); ++i) {
+      if ((i & 4095) == 0) check();
+      if (!std::isfinite(rw[i]) || !std::isfinite(rw2[i]) ||
+          !std::isfinite(aw[i]) || !std::isfinite(aw2[i])) throw Invalid();
+    }
+    check();
     // All fallible and interruptible work precedes the constant-time swaps.
     regret.swap(next_regret); average.swap(next_average);
     regret_visits.swap(next_regret_visits); average_visits.swap(next_average_visits);
+    regret_weight.swap(rw); regret_weight2.swap(rw2);
+    this->average_weight.swap(aw); average_weight2.swap(aw2);
     ++rounds; samples += pending.size(); leaf_requests += requests.size();
     discard(false);
   }
 };
 }
 
-extern "C" void *hunl_flop_create(int n, int buckets, int threads, double exploration,
+extern "C" void *hunl_flop_create(int n, int buckets, int threads, double exploration, double blueprint_floor,
     const int32_t *nodes, const int32_t *children, int edges, const double *values,
     int tables, const int32_t *counts, const double *priors,
     const double *sampling_priors, uint64_t memory_limit) {
-  try { return new flop::Solver(n, buckets, threads, exploration, nodes, children, edges, values,
+  try { return new flop::Solver(n, buckets, threads, exploration, blueprint_floor, nodes, children, edges, values,
                                tables, counts, priors, sampling_priors, memory_limit); }
   catch (...) { return nullptr; }
 }
@@ -410,4 +447,14 @@ extern "C" void hunl_flop_stats(void *handle, uint64_t *out) {
   out[3] = solver->aborts; out[4] = solver->pool.peak.load(); out[5] = solver->pool.jobs.load();
   out[6] = solver->prepared_nodes; out[7] = std::max(solver->peak_bytes, solver->base_bytes + solver->pending_bytes.load());
   out[8] = solver->staged ? 1 : 0; out[9] = solver->tables.size();
+}
+
+extern "C" void hunl_flop_support(void *handle, int id, double *rw, double *rw2,
+                                  double *aw, double *aw2) {
+  auto solver = static_cast<flop::Solver *>(handle);
+  for (int bucket = 0; bucket < solver->B; ++bucket) {
+    auto row = int64_t(id) * solver->B + bucket;
+    rw[bucket] = solver->regret_weight[row]; rw2[bucket] = solver->regret_weight2[row];
+    aw[bucket] = solver->average_weight[row]; aw2[bucket] = solver->average_weight2[row];
+  }
 }

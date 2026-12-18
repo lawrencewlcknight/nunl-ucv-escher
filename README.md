@@ -67,6 +67,11 @@ strategy for public-belief updates. Independent validation gates precede a
 direct comparison against corrected advanced search at the same 30-second
 decision allowance. P368 remains frozen throughout the standalone Batch job.
 
+The [P368 balanced flop experiment](docs/p368_balanced_flop_search.md) combines
+parallel continuation generation, stratified sampling, potential-aware hand
+clusters and branch-specific support/stability gates. It compares the candidate
+with the existing compiled turn/river agent using fresh duplicate deals.
+
 The [P368 flop-rollout search experiment](docs/p368_flop_search.md) adds sampled
 bilateral flop search to the tested compiled turn/river agent. A fixed 1,000-hand
 duplicate-deal comparison runs on one `c4-standard-24`, with two matches and
