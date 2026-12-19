@@ -1,0 +1,501 @@
+{
+  "schema_version": 1,
+  "labels": [
+    "P200",
+    "P224",
+    "P248",
+    "P272",
+    "P296",
+    "P320",
+    "P344",
+    "P368"
+  ],
+  "training_source_fingerprint": "b4510da50376a69972b2420cd7f5f2d7193291d61fc1624b457b817298b1704b",
+  "training_seed": 20261115,
+  "policy_group_sampling": "objective_mass",
+  "architecture": {
+    "game": {
+      "name": "HUNL",
+      "open_spiel_game": "universal_poker",
+      "parameters": {
+        "betting": "nolimit",
+        "bettingAbstraction": "fullgame",
+        "blind": "50 100",
+        "stack": "20000 20000",
+        "firstPlayer": "1 2 2 2",
+        "numPlayers": 2,
+        "numRounds": 4,
+        "numSuits": 4,
+        "numRanks": 13,
+        "numHoleCards": 2,
+        "numBoardCards": "0 3 1 1"
+      },
+      "interface_version": 2,
+      "action_menu": [
+        "fold",
+        "check_call",
+        "min_raise",
+        "half_pot",
+        "pot",
+        "double_pot",
+        "all_in"
+      ],
+      "raise_units": "total contribution over hand",
+      "pot_fraction_rule": "raise by fraction of pot after calling; round half up",
+      "duplicate_rule": "first menu index wins; all_in reserves maximum raise",
+      "stack_reset": "every hand",
+      "rake": 0
+    },
+    "feature_encoder": {
+      "id": "hunl_strategic_public_state_v5",
+      "version": 5,
+      "raw_open_spiel_size": 760,
+      "policy_layout": {
+        "name": "strategic_player_v5",
+        "total_size": 569,
+        "card_size": 208,
+        "strategic_size": 63
+      },
+      "full_state_layout": {
+        "name": "strategic_critic_v5",
+        "total_size": 688,
+        "card_size": 260,
+        "strategic_size": 130
+      },
+      "board_channels": [
+        "flop",
+        "turn",
+        "river"
+      ],
+      "bet_amount_scale_chips": 20000,
+      "action_menu": [
+        "fold",
+        "check_call",
+        "min_raise",
+        "half_pot",
+        "pot",
+        "double_pot",
+        "all_in"
+      ],
+      "history_slots": 218,
+      "base_encoder_id": "hunl_exact_public_state_v2",
+      "base_policy_prefix_size": 459,
+      "base_full_state_prefix_size": 511,
+      "strategic_card_features": [
+        "hole_high_rank",
+        "hole_low_rank",
+        "pocket_pair",
+        "hole_suited",
+        "hole_rank_gap",
+        "hole_shared_straight_window",
+        "hole_broadway_fraction",
+        "made_high_card",
+        "made_pair",
+        "made_two_pair",
+        "made_trips",
+        "made_straight",
+        "made_flush",
+        "made_full_house",
+        "made_quads",
+        "made_straight_flush",
+        "made_tiebreak_0",
+        "made_tiebreak_1",
+        "made_tiebreak_2",
+        "made_tiebreak_3",
+        "made_tiebreak_4",
+        "strength_available",
+        "current_win_fraction",
+        "current_tie_fraction",
+        "current_loss_fraction",
+        "current_pot_share",
+        "currently_unbeatable",
+        "board_nuts_removed_fraction",
+        "board_nuts_legal_mass",
+        "board_paired_rank_fraction",
+        "board_max_multiplicity",
+        "board_max_suit_fraction",
+        "board_straight_window_fraction",
+        "board_high_rank",
+        "board_low_rank",
+        "river_board_category",
+        "river_plays_board",
+        "pocket_overpair",
+        "hole_matches_board_top",
+        "hole_overcard_fraction",
+        "hole_matches_board_fraction",
+        "board_flush_blocker_rank",
+        "nut_flush_blocker",
+        "next_straight_completion",
+        "next_flush_completion",
+        "next_either_completion",
+        "runner_runner_straight",
+        "runner_runner_flush",
+        "next_category_improvement",
+        "next_card_available",
+        "next_card_high_card",
+        "next_card_pair",
+        "next_card_two_pair",
+        "next_card_trips",
+        "next_card_straight",
+        "next_card_flush",
+        "next_card_full_house",
+        "next_card_quads",
+        "next_card_straight_flush",
+        "preflop_equity_available",
+        "preflop_equity",
+        "preflop_equity_sampling_se",
+        "currently_strict_nuts"
+      ],
+      "strategic_economics_features": [
+        "observer_is_actor",
+        "observer_in_position",
+        "call_pot_odds",
+        "call_stack_fraction",
+        "effective_stack_pot_share",
+        "log_spr",
+        "facing_all_in",
+        "call_closes_street",
+        "strength_minus_pot_odds",
+        "strength_times_call_fraction",
+        "strength_times_stack_share",
+        "preflop_equity_minus_pot_odds",
+        "preflop_equity_times_call_fraction",
+        "preflop_equity_times_stack_share",
+        "fold_incremental_risk_share",
+        "fold_opponent_call_pot_odds",
+        "fold_called_stack_pot_share",
+        "check_call_incremental_risk_share",
+        "check_call_opponent_call_pot_odds",
+        "check_call_called_stack_pot_share",
+        "min_raise_incremental_risk_share",
+        "min_raise_opponent_call_pot_odds",
+        "min_raise_called_stack_pot_share",
+        "half_pot_incremental_risk_share",
+        "half_pot_opponent_call_pot_odds",
+        "half_pot_called_stack_pot_share",
+        "pot_incremental_risk_share",
+        "pot_opponent_call_pot_odds",
+        "pot_called_stack_pot_share",
+        "double_pot_incremental_risk_share",
+        "double_pot_opponent_call_pot_odds",
+        "double_pot_called_stack_pot_share",
+        "all_in_incremental_risk_share",
+        "all_in_opponent_call_pot_odds",
+        "all_in_called_stack_pot_share",
+        "street_0_raise_count_share",
+        "street_1_raise_count_share",
+        "street_2_raise_count_share",
+        "street_3_raise_count_share",
+        "street_0_aggressor_self",
+        "street_0_aggressor_opponent",
+        "street_1_aggressor_self",
+        "street_1_aggressor_opponent",
+        "street_2_aggressor_self",
+        "street_2_aggressor_opponent",
+        "street_3_aggressor_self",
+        "street_3_aggressor_opponent"
+      ],
+      "policy_extra_order": "own strategic cards before context; actor economics with off-turn strength interactions zero",
+      "critic_extra_order": "P0 strategic cards; P1 strategic cards; current comparison; context; actor economics",
+      "strength_prior": "uniform legal opponent holdings; CURRENT best-five rank, not runout equity",
+      "draw_semantics": "visible-card pattern completion; not clean winning outs; zero on river",
+      "caches_per_process": {
+        "board_tables": 64,
+        "card_vectors": 8192
+      },
+      "grouping": "unchanged exact information states; additive descriptors, no lossy buckets",
+      "history_codes": {
+        "chance": 0,
+        "fold": -1,
+        "check_call": -0.5,
+        "raise": "hand_raise_to / stack"
+      },
+      "feature_order": "exact cards; strategic cards; exact public context; economics",
+      "critic_comparison": [
+        "available",
+        "player0_current_win",
+        "current_tie",
+        "player1_current_win"
+      ],
+      "next_card_categories": "exact marginal best-hand category; flop/turn only; separate from pattern completion",
+      "preflop_equity": {
+        "prior": "uniform compatible opponent holdings",
+        "samples": 4096,
+        "sampling_id": "canonical_visible_cards_blake2b_pcg64_partial_fisher_yates_v1",
+        "cache_entries": 169,
+        "table_id": "holdem_uniform_preflop_pcg64_4096_v1",
+        "table_sha256": "460df22fe919ba899d98229b17a53ea0cc12694feed6ed2c6f83dfbaaef94e2b",
+        "semantics": "sampled showdown equity and standard error; preflop only; never exact nuts"
+      },
+      "aggression": "per-street raise count n/(n+1); last aggressor relative to observer; blinds excluded",
+      "public_aggression_cache_entries": 4096,
+      "strict_nuts": "exact current win fraction equals one; excludes ties and preflop",
+      "preflop_interactions": "sampled preflop equity versus actor call odds, call stack fraction and effective stack share; zero postflop or off-turn"
+    },
+    "input_size": 569,
+    "num_actions": 7,
+    "policy_network_layers": [
+      256,
+      256,
+      256
+    ],
+    "policy_model": {
+      "type": "structured_hunl_mlp_v2",
+      "layout": {
+        "name": "strategic_player_v5",
+        "total_size": 569,
+        "card_size": 208,
+        "strategic_size": 63
+      },
+      "hidden_layers": [
+        256,
+        256,
+        256
+      ],
+      "branch_width": 128,
+      "output_size": 7
+    }
+  },
+  "policies": {
+    "P200": {
+      "label": "P200",
+      "hours": 200,
+      "iteration": 9844,
+      "active_seconds": 720390.316494139,
+      "seed": 20261115,
+      "source_run": "hunl-p176-plus24-batch-20261126",
+      "source_uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p176-plus24-batch-20261126",
+      "source_final_label": "P200",
+      "objects": {
+        "policy.pkl": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p176-plus24-batch-20261126/P200.pkl",
+          "generation": "1795759822616020",
+          "size": 1233678,
+          "sha256": "6a5b67a5f3da22b1d28c47ed2d98de27389c667aad94cd97dc47c3af6af7435b"
+        },
+        "marker.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p176-plus24-batch-20261126/P200.json",
+          "generation": "1795759823243390",
+          "size": 7048,
+          "sha256": "2d7d6130e6b1e516ecd6a149366d81451d87ade3973eebcaab1d9dd51caba566"
+        },
+        "continuation.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p176-plus24-batch-20261126/continuation.json",
+          "generation": "1795759824384795",
+          "size": 43060,
+          "sha256": "55b08d9fe715a671e5bf30576bcb87a22a7ef67e9fcf32861778a90647ec81b2"
+        }
+      }
+    },
+    "P224": {
+      "label": "P224",
+      "hours": 224,
+      "iteration": 10913,
+      "active_seconds": 806818.7288267743,
+      "seed": 20261115,
+      "source_run": "hunl-p200-plus24-batch-20261127",
+      "source_uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p200-plus24-batch-20261127",
+      "source_final_label": "P224",
+      "objects": {
+        "policy.pkl": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p200-plus24-batch-20261127/P224.pkl",
+          "generation": "1795865390349236",
+          "size": 1233652,
+          "sha256": "3d1b62241deacbebdbe0ccfa65bf6410a769a22ec2d697274955401df9fba6fa"
+        },
+        "marker.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p200-plus24-batch-20261127/P224.json",
+          "generation": "1795865390990549",
+          "size": 7062,
+          "sha256": "50e63f26be5d3fe1f3491ab69cc47ae0e755efd6be0a758f72af610c81b5c0f4"
+        },
+        "continuation.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p200-plus24-batch-20261127/continuation.json",
+          "generation": "1795865397142969",
+          "size": 43078,
+          "sha256": "1ccf9c88d7877a656009fbd8db975b9f6cb6db4a051c0b8957f17062d910a958"
+        }
+      }
+    },
+    "P248": {
+      "label": "P248",
+      "hours": 248,
+      "iteration": 11968,
+      "active_seconds": 893282.2076483986,
+      "seed": 20261115,
+      "source_run": "hunl-p224-plus72-batch-20261128",
+      "source_uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128",
+      "source_final_label": "P296",
+      "objects": {
+        "policy.pkl": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128/P248.pkl",
+          "generation": "1795959693991919",
+          "size": 1233680,
+          "sha256": "26b1650e4241361cdec7a922081488b81f4909d1b62a2aa28cbeadaf14ceeb56"
+        },
+        "marker.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128/P248.json",
+          "generation": "1795959694669687",
+          "size": 7057,
+          "sha256": "ce23dc5ffedbaceb44a31fb0febcfc7bed7730a7a45701a261683fc94f4526b8"
+        },
+        "continuation.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128/continuation.json",
+          "generation": "1796137746187071",
+          "size": 111796,
+          "sha256": "898425de6299dcec94caa4b38bdfc70ed169359f18d98f358b33845d34000092"
+        }
+      }
+    },
+    "P272": {
+      "label": "P272",
+      "hours": 272,
+      "iteration": 13017,
+      "active_seconds": 979686.6214336356,
+      "seed": 20261115,
+      "source_run": "hunl-p224-plus72-batch-20261128",
+      "source_uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128",
+      "source_final_label": "P296",
+      "objects": {
+        "policy.pkl": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128/P272.pkl",
+          "generation": "1796048675336277",
+          "size": 1233652,
+          "sha256": "2f1b6581bcbacb9287302f5cf684b7d0878f5de5ddd69606536cd9909359936f"
+        },
+        "marker.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128/P272.json",
+          "generation": "1796048676000218",
+          "size": 7062,
+          "sha256": "ff1e83d90292bdec66cca8383a1349704f4ce5712770574f761f3afb1599962e"
+        },
+        "continuation.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128/continuation.json",
+          "generation": "1796137746187071",
+          "size": 111796,
+          "sha256": "898425de6299dcec94caa4b38bdfc70ed169359f18d98f358b33845d34000092"
+        }
+      }
+    },
+    "P296": {
+      "label": "P296",
+      "hours": 296,
+      "iteration": 14065,
+      "active_seconds": 1066091.9855359637,
+      "seed": 20261115,
+      "source_run": "hunl-p224-plus72-batch-20261128",
+      "source_uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128",
+      "source_final_label": "P296",
+      "objects": {
+        "policy.pkl": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128/P296.pkl",
+          "generation": "1796137743775606",
+          "size": 1233652,
+          "sha256": "2a40bdc2a5b090d79a48a85a07424b0e4846cab810fea9f06e7636215e2576a7"
+        },
+        "marker.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128/P296.json",
+          "generation": "1796137744433975",
+          "size": 7069,
+          "sha256": "ff61dc5ba20a694773df56ef36d03725800948bb1e400917d436e0b20d69b277"
+        },
+        "continuation.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p224-plus72-batch-20261128/continuation.json",
+          "generation": "1796137746187071",
+          "size": 111796,
+          "sha256": "898425de6299dcec94caa4b38bdfc70ed169359f18d98f358b33845d34000092"
+        }
+      }
+    },
+    "P320": {
+      "label": "P320",
+      "hours": 320,
+      "iteration": 15163,
+      "active_seconds": 1152517.1847953838,
+      "seed": 20261115,
+      "source_run": "hunl-p296-plus72-batch-20261201",
+      "source_uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201",
+      "source_final_label": "P368",
+      "objects": {
+        "policy.pkl": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201/P320.pkl",
+          "generation": "1796258312081853",
+          "size": 1233652,
+          "sha256": "152b9e3b04e868a83659353b9e9e8017af17c6438f08c4d7cac40bd543e95e0d"
+        },
+        "marker.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201/P320.json",
+          "generation": "1796258312738394",
+          "size": 7064,
+          "sha256": "21fd81048d28e2dc51f830e3885c77476394625f9cc9eff79df77847fad7215b"
+        },
+        "continuation.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201/continuation.json",
+          "generation": "1796436101746613",
+          "size": 111824,
+          "sha256": "541ad06ffbe334761c9bc8f808f9030c2a16f2a09b807fddaf0fbaffd0add8b4"
+        }
+      }
+    },
+    "P344": {
+      "label": "P344",
+      "hours": 344,
+      "iteration": 16258,
+      "active_seconds": 1238925.2890574029,
+      "seed": 20261115,
+      "source_run": "hunl-p296-plus72-batch-20261201",
+      "source_uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201",
+      "source_final_label": "P368",
+      "objects": {
+        "policy.pkl": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201/P344.pkl",
+          "generation": "1796347194688707",
+          "size": 1233666,
+          "sha256": "961215566726db8473389e5ccd0c942dcaa3bda75604886767871a4ccd03a62c"
+        },
+        "marker.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201/P344.json",
+          "generation": "1796347195314927",
+          "size": 7071,
+          "sha256": "4a4785190eac08c1a0a8e775e09400679cf528005cb49b5dcb4bca25a720da90"
+        },
+        "continuation.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201/continuation.json",
+          "generation": "1796436101746613",
+          "size": 111824,
+          "sha256": "541ad06ffbe334761c9bc8f808f9030c2a16f2a09b807fddaf0fbaffd0add8b4"
+        }
+      }
+    },
+    "P368": {
+      "label": "P368",
+      "hours": 368,
+      "iteration": 17331,
+      "active_seconds": 1325360.742250822,
+      "seed": 20261115,
+      "source_run": "hunl-p296-plus72-batch-20261201",
+      "source_uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201",
+      "source_final_label": "P368",
+      "objects": {
+        "policy.pkl": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201/P368.pkl",
+          "generation": "1796436099295666",
+          "size": 1233680,
+          "sha256": "7558dab48c6918b4b6d6acad29ae41069ffa9a3f8219468afb8f3d26183d7d98"
+        },
+        "marker.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201/P368.json",
+          "generation": "1796436099948527",
+          "size": 7064,
+          "sha256": "bd5e18c2bd760695e4e4376c615e3c73007f4c124f345bfe702233970d4ff3e3"
+        },
+        "continuation.json": {
+          "uri": "gs://clever-overview-399515-fhp-escher-results/hunl/hunl-p296-plus72-batch-20261201/continuation.json",
+          "generation": "1796436101746613",
+          "size": 111824,
+          "sha256": "541ad06ffbe334761c9bc8f808f9030c2a16f2a09b807fddaf0fbaffd0add8b4"
+        }
+      }
+    }
+  }
+}
