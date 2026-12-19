@@ -1,0 +1,266 @@
+"""The scoring clock excludes startup; stopping is time-based and pair-honest."""
+from copy import deepcopy
+import json
+from queue import Queue
+from types import SimpleNamespace
+
+import pytest
+
+from hunl_escher import card_parallel_weight_evaluate as evaluator
+from hunl_escher.combined_affinity import allocate_cpu_sets
+
+
+def row(index, mean=1., complete=True):
+    return dict(group_id=index, phase="main", complete=complete,
+        legs_bb=[mean - 1, mean + 1] if complete else [1000.],
+        diagnostics={arm: dict(searched_decisions=2, card_parallel_turn_searched_decisions=2,
+            parallel_solve_seconds=4., late_completed_iterations=64,
+            parallel_public_card_evaluations=3072) for arm in evaluator.ARMS},
+        decision_seconds={arm: [2., 2.] for arm in evaluator.ARMS},
+        decision_streets={arm: [2, 2] for arm in evaluator.ARMS},
+        decision_cpu_seconds={arm: [20., 20.] for arm in evaluator.ARMS},
+        decision_solver_diagnostics={arm: [{}, {}] for arm in evaluator.ARMS})
+
+
+class Clock:
+    def __init__(self): self.now = 0.
+    def __call__(self): return self.now
+    def sleep(self, duration): self.now += duration
+
+
+class Runner:
+    def __init__(self, clock, rows=(), partial=(), error=None, reached=True, initialization=37.):
+        self.clock, self.rows, self.partial = clock, list(rows), list(partial)
+        self.error, self.reached, self.initialization = error, reached, initialization
+        self.closed = False
+    def wait_ready(self, timeout):
+        assert timeout == 1800
+        self.clock.now += self.initialization
+        return {"0": dict(pid=123, cpu_affinity=list(range(8)))}
+    def collect_until(self, deadline, *, started):
+        assert started == self.initialization
+        assert deadline - started == 43200
+        self.clock.now = deadline
+        return dict(rows=self.rows, partial=self.partial, seconds=43200., error=self.error,
+            time_budget_reached=self.reached, attempted_groups=len(self.rows) + len(self.partial),
+            shutdown_seconds=.1)
+    def close(self): self.closed = True
+
+
+def test_twelve_hours_starts_after_readiness_and_is_successful_with_random_sample(tmp_path):
+    clock = Clock()
+    partial = row(2, complete=False)
+    partial["diagnostics"]["sweep_dependent"]["card_parallel_turn_fallback_decisions"] = 3
+    runner = Runner(clock, [row(0, 1), row(1, 3)], [partial])
+    report = evaluator.evaluate_with_runner(runner, tmp_path, identity={}, configurations={},
+        qualification={}, clock=clock)
+    assert report["status"] == "COMPLETE_TIME_BUDGET"
+    assert report["initialization_seconds"] == 37
+    assert report["play_seconds"] == report["requested_play_seconds"] == 43200
+    assert report["elapsed_seconds"] == 43237
+    assert report["completed_hands"] == 4 and report["independent_dealt_observations"] == 2
+    assert report["completed_unpaired_hands"] == 1
+    assert report["result"]["bb_per_100"] == 200
+    assert not report["result"]["confirmatory"]
+    assert report["inference_label"] == "DESCRIPTIVE_TIME_BOUNDED"
+    assert report["plan"]["planned_hands"] is report["plan"]["planned_groups"] is None
+    assert "missing_groups" not in report
+    assert report["workers_stopped"] and runner.closed
+    assert report["attempt_diagnostics"]["search_diagnostics"]["sweep_dependent"]["card_parallel_turn_fallback_decisions"] == 3
+    assert len((tmp_path / "main.jsonl").read_text().splitlines()) == 3
+    assert json.loads((tmp_path / "report.json").read_text()) == report
+    assert "Incomplete pairs: 1" in (tmp_path / "summary.md").read_text()
+    assert not list(tmp_path.glob("pilot*"))
+
+
+def test_even_huge_score_never_changes_timed_study(tmp_path):
+    clock = Clock()
+    report = evaluator.evaluate_with_runner(Runner(clock, [row(0, 10000), row(1, 11000)]), tmp_path,
+        identity={}, configurations={}, qualification={}, clock=clock)
+    assert report["play_seconds"] == 43200
+    assert report["status"] == "COMPLETE_TIME_BUDGET"
+    assert report["result"]["conclusion"] == "time_bounded_descriptive"
+    assert not report["result"]["confirmatory"]
+
+
+@pytest.mark.parametrize("error,reached", [("worker failed", True), (None, False)])
+def test_failure_is_distinct_from_normal_time_completion(tmp_path, error, reached):
+    clock = Clock()
+    report = evaluator.evaluate_with_runner(Runner(clock, error=error, reached=reached), tmp_path,
+        identity={}, configurations={}, qualification={}, clock=clock)
+    assert report["status"] == "EVALUATION_ERROR"
+    assert report["error"] and report["workers_stopped"]
+
+
+def test_initialization_failure_stops_workers_and_never_starts_clock(tmp_path):
+    clock = Clock()
+    class Failed(Runner):
+        def wait_ready(self, timeout): raise RuntimeError("checkpoint corrupt")
+        def collect_until(self, *args, **kwargs): pytest.fail("must not start scoring")
+    report = evaluator.evaluate_with_runner(Failed(clock), tmp_path, identity={}, configurations={},
+        qualification={}, clock=clock)
+    assert report["status"] == "EVALUATION_ERROR" and "checkpoint corrupt" in report["error"]
+    assert report["play_seconds"] == 0 and report["workers_stopped"]
+
+
+def test_analysis_failure_preserves_raw_rows_and_shutdown_proof(tmp_path):
+    clock = Clock()
+    malformed = row(0)
+    malformed["decision_streets"]["sweep_dependent"] = []
+    report = evaluator.evaluate_with_runner(Runner(clock, [malformed]), tmp_path,
+        identity={}, configurations={}, qualification={}, clock=clock)
+    assert report["status"] == "EVALUATION_ERROR" and report["workers_stopped"]
+    assert "aligned" in report["analysis_error"]
+    assert (tmp_path / "main.jsonl").exists()
+
+
+def test_parent_interruption_keeps_streamed_scored_pairs_and_inflight_attempts(tmp_path):
+    clock = Clock()
+    class Interrupted(Runner):
+        def collect_until(self, deadline, *, started):
+            self.callback("group_complete", row(0, 7.))
+            assert len((tmp_path / "main.jsonl").read_text().splitlines()) == 1
+            self.callback("leg_progress", row(1, complete=False))
+            clock.now += 10
+            raise KeyboardInterrupt("stop")
+    report = evaluator.evaluate_with_runner(Interrupted(clock), tmp_path,
+        identity={}, configurations={}, qualification={}, clock=clock)
+    assert report["status"] == "EVALUATION_ERROR" and report["workers_stopped"]
+    assert report["completed_hands"] == 2 and report["completed_unpaired_hands"] == 1
+    assert len(report["partial_groups"]) == 1 and report["attempted_groups"] == 2
+    assert report["play_seconds"] == 10
+    assert len((tmp_path / "main.jsonl").read_text().splitlines()) == 2
+    assert report["partial_groups"][0]["censoring_reason"] == "parent_interrupted"
+
+
+def test_partial_pairs_and_duplicate_ids_rejected_from_inference():
+    with pytest.raises(ValueError): evaluator.summarize([row(0, complete=False)])
+    with pytest.raises(ValueError): evaluator.summarize([row(0), row(0)])
+
+
+
+def test_only_weighting_field_changes_and_both_keep_river_fixed():
+    configurations = evaluator.default_configurations()
+    candidate, control = [configurations[arm] for arm in evaluator.ARMS]
+    assert [k for k in candidate if candidate[k] != control[k]] == ["turn_weighting"]
+    for config in configurations.values():
+        assert config["solver_threads"] == 16 and config["card_workers"] == 4
+        assert config["batch_size"] == 48 and config["turn_min_iterations"] == 64
+        assert config["late_iterations"] == 1048576
+        assert config["max_decision_seconds"] == 60
+        assert config["fixed_river_mixture"] == 1.
+        assert config["early_search_enabled"] is False
+
+
+def qualification():
+    return dict(status="PASS", admission_gate_passed=True, workers_stopped=True,
+        checkpoint_sha256="frozen", selected_layout=dict(workers=3, threads=16),
+        configurations=evaluator.default_configurations())
+
+
+def test_qualification_pins_engine_layout_and_checkpoint():
+    value = qualification()
+    assert evaluator.validate_qualification(value, "frozen")[:2] == (3, 16)
+    for key, change in (("workers_stopped", False), ("checkpoint_sha256", "other"),
+                        ("selected_layout", dict(workers=4, threads=12))):
+        altered = deepcopy(value)
+        altered[key] = change
+        with pytest.raises(ValueError): evaluator.validate_qualification(altered, "frozen")
+    altered = deepcopy(value)
+    altered["configurations"]["fixed"]["turn_min_iterations"] = 65
+    with pytest.raises(ValueError): evaluator.validate_qualification(altered, "frozen")
+
+
+def test_deployed_weights_use_completed_sweeps_and_account_for_fallback():
+    value = row(0)
+    for arm in evaluator.ARMS:
+        expected = .875 if arm == "fixed" else .5
+        value["diagnostics"][arm] = dict(card_parallel_turn_searched_decisions=1,
+            card_parallel_turn_fallback_decisions=1, card_parallel_turn_deployed_mixture_sum=expected)
+        value["decision_solver_diagnostics"][arm] = [
+            dict(late_completed_iterations=64, card_parallel_turn_searched_decisions=1,
+                 card_parallel_turn_deployed_mixture_sum=expected),
+            dict(late_completed_iterations=20, card_parallel_turn_fallback_decisions=1)]
+    result = evaluator._diagnostics([value])["weight_comparison"]
+    assert result["fixed"]["mean_deployed_turn_mixture_including_fallback"] == .4375
+    assert result["sweep_dependent"]["deployed_turn_weights"]["mean"] == .5
+    assert result["sweep_dependent"]["deployed_turn_sweeps"]["mean"] == 64
+    value["decision_solver_diagnostics"]["sweep_dependent"][0]["card_parallel_turn_deployed_mixture_sum"] = .875
+    with pytest.raises(ValueError, match="violates"): evaluator._diagnostics([value])
+
+
+def test_remaining_initialization_allowance_is_used(tmp_path):
+    clock = Clock()
+    class Limited(Runner):
+        def wait_ready(self, timeout):
+            assert timeout == 123
+            self.clock.now += self.initialization
+            return {}
+    report = evaluator.evaluate_with_runner(Limited(clock), tmp_path, identity={}, configurations={},
+        qualification={}, clock=clock, initialization_max_seconds=123)
+    assert report["status"] == "COMPLETE_TIME_BUDGET"
+
+
+def test_readiness_after_setup_deadline_never_starts_scored_play(tmp_path):
+    clock = Clock()
+    class Late(Runner):
+        def wait_ready(self, timeout):
+            self.clock.now += timeout + 1
+            return {}
+        def collect_until(self, *args, **kwargs):
+            pytest.fail("Expired setup must not start the study")
+    report = evaluator.evaluate_with_runner(Late(clock), tmp_path, identity={}, configurations={},
+        qualification={}, clock=clock, initialization_max_seconds=123)
+    assert report["status"] == "EVALUATION_ERROR"
+    assert report["workers_stopped"] and report["play_seconds"] == 0
+    assert "setup allowance" in report["error"]
+
+
+def test_design_serialization_is_part_of_remaining_setup_budget(tmp_path, monkeypatch):
+    clock = Clock()
+    write = evaluator._write_json
+    def slow_write(path, value):
+        write(path, value)
+        if path.name == "design.json":
+            clock.now += 7
+    monkeypatch.setattr(evaluator, "_write_json", slow_write)
+    class Limited(Runner):
+        def wait_ready(self, timeout):
+            assert timeout == 116
+            self.initialization = clock.now
+            return {}
+    report = evaluator.evaluate_with_runner(Limited(clock), tmp_path, identity={}, configurations={},
+        qualification={}, clock=clock, initialization_max_seconds=123)
+    assert report["status"] == "COMPLETE_TIME_BUDGET"
+    assert report["initialization_seconds"] == 7
+
+
+@pytest.mark.parametrize("seconds", [0, -1, 1801, float("nan"), float("inf")])
+def test_invalid_initialization_allowance_is_rejected(tmp_path, seconds):
+    with pytest.raises(ValueError):
+        evaluator.evaluate_with_runner(Runner(Clock()), tmp_path, identity={}, configurations={},
+            qualification={}, initialization_max_seconds=seconds)
+
+
+def test_real_duplicate_deals_are_swapped_with_same_engine_factory():
+    from hunl_escher.game import load_hunl_game
+    import time
+    seen = []
+    class Uniform:
+        def reset_hand(self): pass
+        def action_probabilities_from_view(self, view, *, decision_deadline=None):
+            seen.append((view.player, tuple(view.hole_cards)))
+            actions = [i for i, allowed in enumerate(view.legal_mask) if allowed]
+            return {i: 1/len(actions) for i in actions}
+        def diagnostics(self): return {}
+        def close(self): pass
+    calls = []
+    def factory(arm, game, blueprint, config, seed):
+        calls.append((arm, seed))
+        return Uniform()
+    group = evaluator.duplicate_group(load_hunl_game(), None, evaluator.default_configurations(),
+        factory=factory, seed=evaluator.DEFAULT_SEED, phase="main", group_id=0,
+        deadline=time.monotonic()+30)
+    assert group["complete"] and len(group["legs_bb"]) == 2, group.get("error")
+    assert [arm for arm, seed in calls] == list(evaluator.ARMS)*2
+    assert seen
