@@ -189,7 +189,8 @@ class HeadToHeadRunner(shared.HeadToHeadRunner):
                 for row in latest.values():
                     active = row.get("active_decision")
                     if active and now >= active["hard_deadline_monotonic"]:
-                        error = f"DecisionHardLimit: group {row['group_id']} exceeded 75 seconds"
+                        error = (f"DecisionHardLimit: group {row['group_id']} exceeded its "
+                                 f"{active.get('hard_guard_seconds', 75.):g}-second hard guard")
                         row.update(error=error, censored_decision=dict(active,
                             observed_seconds=now - active["started_monotonic"]))
                         break

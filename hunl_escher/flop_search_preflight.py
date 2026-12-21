@@ -135,7 +135,7 @@ def _measure(checkpoint, configurations, *, threads, workers, phase, cpus, deadl
             if now >= deadline:
                 raise TimeoutError("Preflight exceeded the task's remaining budget")
             if any(now >= item["hard_deadline"] for item in active.values()):
-                raise TimeoutError("Preflight decision exceeded its 75-second hard guard")
+                raise TimeoutError("Preflight decision exceeded its declared hard guard")
             try:
                 worker, event, value = messages.get(timeout=min(.1, deadline - now))
             except Empty:

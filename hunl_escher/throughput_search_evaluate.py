@@ -54,7 +54,7 @@ def decision_guard(seconds=HARD_DECISION_SECONDS):
         raise RuntimeError("Unix decision timers are required")
     previous = signal.getsignal(signal.SIGALRM)
     def expired(signum, frame):
-        raise DecisionHardLimit("Decision exceeded 75-second hard guard")
+        raise DecisionHardLimit(f"Decision exceeded {seconds:g}-second hard guard")
     signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
@@ -140,8 +140,18 @@ def _process_peak_bytes():
 
 def duplicate_group(game, blueprint, configurations, *, seed, phase, group_id,
                     deadline=math.inf, factory=search_factory, clock=time.monotonic,
-                    progress=None, guard=decision_guard, arms=ARMS):
+                    progress=None, guard=decision_guard, arms=ARMS,
+                    decision_seconds_by_arm=None, hard_decision_seconds_by_arm=None):
     """Policies receive private DecisionViews, never the underlying dealt state."""
+    soft_limits = ({arm: DECISION_SECONDS for arm in arms} if decision_seconds_by_arm is None
+                   else dict(decision_seconds_by_arm))
+    hard_limits = ({arm: HARD_DECISION_SECONDS for arm in arms} if hard_decision_seconds_by_arm is None
+                   else dict(hard_decision_seconds_by_arm))
+    if set(soft_limits) != set(arms) or set(hard_limits) != set(arms):
+        raise ValueError("Every arm requires its own decision and watchdog allowance")
+    if any(not math.isfinite(soft_limits[arm]) or not math.isfinite(hard_limits[arm])
+           or not 0 < soft_limits[arm] < hard_limits[arm] for arm in arms):
+        raise ValueError("Decision allowances must be finite, positive and below their hard guards")
     if phase != "main" or seed < 0 or group_id < 0:
         raise ValueError("Invalid evaluation stream identity")
     streams = np.random.SeedSequence([seed, int(phase == "main"), group_id]).spawn(7)
@@ -190,13 +200,15 @@ def duplicate_group(game, blueprint, configurations, *, seed, phase, group_id,
                 cpu_started = time.process_time()
                 diagnostics_before = deepcopy(policies[arm].diagnostics())
                 view = state.decision_view()
+                soft_limit, hard_limit = soft_limits[arm], hard_limits[arm]
                 row["active_decision"] = dict(arm=arm, started_monotonic=started,
-                    hard_deadline_monotonic=started + HARD_DECISION_SECONDS, street=view.street)
+                    decision_allowance_seconds=soft_limit, hard_guard_seconds=hard_limit,
+                    hard_deadline_monotonic=started + hard_limit, street=view.street)
                 publish()
                 try:
-                    with guard(max(1e-9, HARD_DECISION_SECONDS - (clock() - started))):
+                    with guard(max(1e-9, hard_limit - (clock() - started))):
                         probabilities = _native_policy(policies[arm], view,
-                            min(deadline, started + DECISION_SECONDS))
+                            min(deadline, started + soft_limit))
                 finally:
                     elapsed = clock() - started
                     row["decision_seconds"][arm].append(elapsed)
@@ -205,7 +217,7 @@ def duplicate_group(game, blueprint, configurations, *, seed, phase, group_id,
                     row["decision_solver_diagnostics"][arm].append(
                         _diagnostic_delta(diagnostics_before, policies[arm].diagnostics()))
                     row.pop("active_decision", None)
-                if elapsed >= HARD_DECISION_SECONDS:
+                if elapsed >= hard_limit:
                     raise DecisionHardLimit(f"{arm} measured decision took {elapsed:.6f}s")
                 if clock() >= deadline:
                     row["partial_leg"] = dict(candidate_seat=seat, dealt_cards=dealt)
