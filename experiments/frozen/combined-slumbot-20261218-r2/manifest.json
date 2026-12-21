@@ -1,0 +1,18 @@
+{
+  "schema": "hunl-frozen-source-overlay-v1",
+  "reference_run": "hunl-p368-combined-slumbot-20261218-r2",
+  "source_archive_sha256": "58a6a4920d30761e5d8a252b5ca7defe22b2b988edfdf8a36e9e5168816b269f",
+  "purpose": "Restore exact original production solver for extension/comparator; working tree implementations remain unchanged",
+  "files": {
+    "combined_range_search.py": {
+      "sha256": "57ed6593089f892eb014c68365d05339bc9c058dcc717a9acb7d54299baa02ff",
+      "size": 29102,
+      "archive_member": "hunl_escher/combined_range_search.py"
+    },
+    "combined_kernel.cpp": {
+      "sha256": "71c867c4a1d492d4aa4f699804313eab5f45b93a22aa61159f41fe1a6895fd4a",
+      "size": 20863,
+      "archive_member": "hunl_escher/combined_kernel.cpp"
+    }
+  }
+}

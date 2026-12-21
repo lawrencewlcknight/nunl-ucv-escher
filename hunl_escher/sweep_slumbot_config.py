@@ -1,0 +1,115 @@
+"""Frozen combined/sweep-only Slumbot replication contracts; stdlib imports only.
+
+The agent difference is the native backend. Search parameters, including the
+sweep-dependent deployment mixture, are identical. Fresh action streams do not
+change the frozen search seed or reuse the original benchmark's random stream.
+"""
+from __future__ import annotations
+
+from . import combined_slumbot_config as reference
+from .card_parallel_slumbot_config import verify_source_integrity
+
+EXPERIMENT = "hunl_p368_sweep_slumbot_replication_4000_v1"
+VARIANTS = ("combined", "river_sweep")
+REFERENCE_RUN = "hunl-p368-combined-slumbot-20261218-r2"
+RUN_NAMES = {
+    "combined": "hunl-p368-combined-slumbot-extension-20261221",
+    "river_sweep": "hunl-p368-river-sweep-slumbot-20261221",
+}
+HISTORICAL_OUTPUT_URI = "gs://praxis-citron-391817-fhp-escher-results/hunl/" + REFERENCE_RUN
+HISTORICAL_FILES = {
+    "report.json": "81d43ae377bf3563a03385ee7b919b3493378eae62316c06e258008ccadf7cee",
+    "hand_results.jsonl": "2e86e3a59ff6ad05bc876faaf2396ded984f2d0e0231ef90a9f553826e5eb9ef",
+}
+HISTORICAL_GENERATIONS = {"report.json": 1797637054535708,
+                          "hand_results.jsonl": 1797637056265232}
+HISTORICAL_SIZES = {"report.json": 330329, "hand_results.jsonl": 17866429}
+WORKERS = 4
+SOLVER_THREADS = 12
+MACHINE_TYPE = "c4-highcpu-48"
+MACHINE_VCPUS = 48
+CPU_MILLI = 48000
+MEMORY_MIB = 90000
+CPU_AFFINITY_MODE = "disjoint_12_vcpu_per_worker"
+TOTAL_HANDS = 4000
+ACTION_SEEDS = {"combined": 36821101, "river_sweep": 36821201}
+ACTION_SEED = ACTION_SEEDS["combined"]
+DECISION_SOFT_LIMIT_SECONDS = reference.DECISION_SOFT_LIMIT_SECONDS
+DECISION_LIMIT_SECONDS = reference.DECISION_LIMIT_SECONDS
+STARTUP_SECONDS = reference.STARTUP_SECONDS
+REQUEST_TIMEOUT_SECONDS = reference.REQUEST_TIMEOUT_SECONDS
+SETUP_MAX_SECONDS = reference.SETUP_MAX_SECONDS
+PREFLIGHT_MAX_SECONDS = reference.PREFLIGHT_MAX_SECONDS
+BENCHMARK_SECONDS = reference.BENCHMARK_SECONDS
+TASK_MAX_SECONDS = reference.TASK_MAX_SECONDS
+PUBLICATION_RESERVE_SECONDS = reference.PUBLICATION_RESERVE_SECONDS
+THROUGHPUT_GATE_ENABLED = False
+SOURCE_MANIFEST_NAME = "source_integrity.json"
+TESTED_SOURCE_HASHES = dict(reference.TESTED_SOURCE_HASHES)
+TESTED_SOURCE_ARCHIVE_SHA256 = reference.TESTED_SOURCE_ARCHIVE_SHA256
+REFERENCE_PREFLIGHT_SHA256 = reference.REFERENCE_PREFLIGHT_SHA256
+REFERENCE_PREFLIGHT_URI = reference.REFERENCE_PREFLIGHT_URI
+REFERENCE_POSITION_RATES = dict(reference.REFERENCE_POSITION_RATES)
+
+
+def validate_variant(variant):
+    if not isinstance(variant, str) or variant not in VARIANTS:
+        raise ValueError("Variant must be 'combined' or 'river_sweep'")
+    return variant
+
+
+def action_seed(variant="combined"):
+    return ACTION_SEEDS[validate_variant(variant)]
+
+
+def search_configuration(variant="combined"):
+    """Exactly the r2 values for both policies; no new weighting or early search."""
+    validate_variant(variant)
+    return reference.search_configuration()
+
+
+def verify_tested_sources(variant=None, package=None):
+    """Require archived original bytes, including the pre-card-parallel kernel."""
+    if variant is not None:
+        validate_variant(variant)
+    verified = reference.verify_tested_sources(package)
+    return dict(verified, reference_slumbot_run=REFERENCE_RUN,
+                verification_scope="Original combined and river-sweep source bytes; no throughput edits in the sweep-only variant")
+
+
+def experiment_design(variant="combined"):
+    variant = validate_variant(variant)
+    combined = variant == "combined"
+    result = reference.experiment_design()
+    result.update(experiment=EXPERIMENT, variant=variant,
+        policy_variant=("original_r2_combined_turn_river_search" if combined
+                        else "original_river_sweep_without_throughput_optimizations"),
+        policy_class="CombinedSearchPolicy" if combined else "RiverSweepSearchPolicy",
+        solver_class="CombinedRangeSearch" if combined else "RiverSweepRangeSearch",
+        turn_solver_class="CombinedRangeSearch" if combined else "RiverSweepRangeSearch",
+        river_solver_class="CombinedRangeSearch" if combined else "ParallelRangeSearch",
+        reference_slumbot_run=REFERENCE_RUN,
+        new_source_integrity="Every archived runtime file is verified against source_integrity.json; the bootstrap independently checks the entire archive digest",
+        search_config=search_configuration(variant),
+        machine=MACHINE_TYPE, machine_vcpus=MACHINE_VCPUS,
+        cpu_milli=CPU_MILLI, memory_mib=MEMORY_MIB,
+        worker_seeds=[action_seed(variant) + i for i in range(WORKERS)],
+        worker_seed_scope="Fresh variant-specific action-sampling streams; original search seed remains 20261222",
+        historical_worker_seeds=[reference.ACTION_SEED + i for i in range(WORKERS)],
+        candidate_change=("Fresh replication of the original r2 search implementation"
+                          if combined else "Replace only throughput-optimized turn/river kernels with the original river-sweep turn and parallel river kernels"),
+        throughput_optimizations=combined, river_card_parallelism=False,
+        preflop_and_flop_policy="Frozen P368 unchanged",
+        deployment_mixture="Original sweep-dependent N/(N+64); conservative P368 fallback and original admission criteria",
+        hardware_equivalence_verified=False,
+        hardware_change="Same 48 vCPUs and four disjoint 12-vCPU sets; highcpu VM supplies 96 GiB physical RAM and a 90000 MiB Batch request",
+        memory_cap_scope="16 GiB per native solver is not a total-process memory limit",
+        memory_measurement="Sample scoring coordinator plus worker process RSS and Linux cgroup current/peak memory; distinguish sampled process sums from cgroup peak and solver accounting",
+        compute_comparability_note="Per-decision sources/settings and CPU allocation preserved; measure fixed-position throughput on the cheaper highcpu VM without a throughput admission gate",
+        max_concurrent_http_requests=1, minimum_request_interval_seconds=.5,
+        pacing_scope="Per job only; run the two jobs sequentially to retain the original aggregate API envelope",
+        historical_combined_pooling=combined,
+        historical_pooling_scope=("Separate descriptive 8000-hand cumulative report from original 4000 plus new completed hands; retain the fresh standalone result and disclose changed hardware, independent sessions/deals and unverified opponent version"
+                                  if combined else "Never pool sweep-only hands with combined-agent history"),
+        interpretation="Fresh private absolute Slumbot benchmark. Cross-run comparison is unpaired; no causal hardware, opponent-version or exploitability claim.")
+    return result

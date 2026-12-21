@@ -1,0 +1,120 @@
+# P368 combined and river-sweep Slumbot benchmarks
+
+These two private experiments measure the original combined-search agent and its
+river-sweep-only counterpart against Slumbot. Each plays **4,000 new main-study
+hands, with no pilot**. P368 remains frozen; neither experiment trains a model or
+registers a public leaderboard account.
+
+| Variant | Job | Agent |
+| --- | --- | --- |
+| `combined` | `hunl-p368-combined-slumbot-extension-20261221` | Original P368 + advanced search + compiled parallel solver + throughput optimization + river sweep |
+| `river_sweep` | `hunl-p368-river-sweep-slumbot-20261221` | Same agent and search settings, using the original river-sweep turn backend and parallel river backend without throughput optimization |
+
+The combined variant extends the historical
+`hunl-p368-combined-slumbot-20261218-r2` sample. It reports the new 4,000 hands
+separately and, after checking the historical report and every historical result
+against pinned identities, writes a cumulative report for up to 8,000 hands.
+The river-sweep variant has no historical pooling.
+
+## What is held fixed
+
+Both agents retain the original P368 preflop/flop policy, betting tree, turn
+sweeps over 48 public river-card candidates, original iteration ceilings,
+conservative fallback, and deployment weight `N / (N + 64)`. They have the same
+60-second inclusive decision allowance and 75-second hard watchdog. These jobs
+do **not** introduce fixed deployment weights, card-level parallelism, balanced
+flop search or adaptive river stopping. New action-sampling seeds provide fresh
+random streams; the search seed remains `20261222`.
+
+The current working tree contains subsequent changes to two combined-solver
+files. To reproduce the historical agent, preparation overlays only
+`combined_range_search.py` and `combined_kernel.cpp` with the original archived
+bytes inside each new source archive. The portable snapshots and their provenance
+are under `experiments/frozen/combined-slumbot-20261218-r2/`. Preparation verifies
+all original dependency hashes; it does not modify the working-tree solver.
+Every runtime source file is additionally recorded in `source_integrity.json`,
+which the cloud worker checks before loading P368. The bootstrap checks the whole
+archive digest independently.
+
+## Hardware, timing and API use
+
+Both jobs run in project `praxis-citron-391817`, compute region `us-central1`, on
+one **`c4-highcpu-48`**. Batch requests 48 vCPUs and **90,000 MiB** from the VM's
+96 GiB memory. Four concurrent hands receive disjoint sets of 12 vCPUs, with
+single-threaded Torch inference. The existing 16 GiB native-solver bound is not
+a total-process memory bound: scoring records process RSS and Linux cgroup
+current/peak memory to measure the complete workload.
+
+The expected duration is approximately **10–12 hours per job**, excluding the
+Batch queue. This is an estimate from the previous combined run, not a measured
+highcpu result; memory bandwidth and the different native backend can change
+throughput. Setup is capped at three hours, scoring at eighteen hours, and the
+entire task at twenty-one hours. A 900-second publication reserve is included in
+that task cap. Slow setup or publication preparation can therefore reduce the
+available scoring time. The report distinguishes complete and partial samples.
+There are no automatic task or game-request retries.
+
+All four workers share one serialized HTTP gateway with a minimum 0.5-second
+request interval. **Run these two jobs sequentially.** The gateway limit applies
+within one job; launching both together would double the aggregate API envelope.
+Before writing any cloud objects, the launcher refuses submission if a job from
+either new experiment family is still queued, scheduled, running or otherwise
+nonterminal. A completed or failed peer permits the next job. There is no
+automatic scheduling or monitoring.
+
+Results are written beneath
+`gs://praxis-citron-391817-fhp-escher-results/hunl/`. Submission checks that the
+bucket is regional `EUROPE-WEST1`; compute remains in `us-central1`. Numerical,
+cancellation, legal-policy and deadline checks must pass before live hands.
+Fixed-position throughput is recorded diagnostically, with no speed threshold.
+
+## Prepare and run
+
+Run from the HUNL repository. Preparation uses the standard library only and
+does not submit a job:
+
+```bash
+cd /Users/lawrenceknight/Documents/deep_cfr_v3/hunl-ucv-escher
+
+python3 -S tools/launch_sweep_slumbot.py --variant combined
+python3 -S tools/launch_sweep_slumbot.py --variant river_sweep
+```
+
+Prepared directories are immutable. If they already exist, use their existing
+`launch.json`, `job.json`, `run.sh` and `source.tar.gz` rather than preparing them
+again. Submission validates every prepared file, verifies the output bucket,
+checks that the Batch job and output prefix do not already exist, verifies the
+P368 source identity, and uses create-only uploads. Combined-history reads use
+pinned object generations and independently verified sizes and SHA-256 hashes.
+
+Start the combined extension:
+
+```bash
+python3 -S tools/launch_sweep_slumbot.py \
+  --submit-prepared outputs/cloud-hunl-p368-combined-slumbot-extension-20261221
+```
+
+After that job reaches a terminal state, start the river-sweep benchmark:
+
+```bash
+python3 -S tools/launch_sweep_slumbot.py \
+  --submit-prepared outputs/cloud-hunl-p368-river-sweep-slumbot-20261221
+```
+
+## Analysis and interpretation
+
+The exact analytical download allowlist is saved in each plan's `download_files`.
+It includes the design, report, completed hand results, per-decision timing,
+backend/resource preflight, source verification and cloud status. The combined
+variant additionally includes historical-source verification and the cumulative
+report. Model files, source archives, logs and full action journals are excluded
+from that list. Private token-free audit journals remain separately available in
+cloud storage.
+
+The new combined result is the primary standalone result. Its cumulative report
+adds independent historical hands descriptively; the VM type changed and the
+opponent version is unverified. Likewise, comparing these two Slumbot runs is an
+unpaired comparison, not a duplicate-deal head-to-head experiment. Report
+confidence intervals, completed sample counts, errors, fallback rates, actual
+decision timings, useful solver work and memory alongside winnings. A completed
+Batch job alone does not establish that all 4,000 hands were played.
