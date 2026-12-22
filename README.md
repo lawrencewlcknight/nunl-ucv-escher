@@ -12,6 +12,10 @@ turn all-in draw equity, blocker/kicker contrasts, checkpoint comparisons and a
 locked assessment split. A self-contained HTML report identifies specific costly
 decisions; no training or external API is required.
 
+The [P368 range and DCFR experiment](docs/p368_range_dcfr_search.md) tests
+search-informed opponent ranges and discounted turn solving against Combined.
+Two validation stages precede 1,200 duplicate pairs on a single 24-vCPU VM.
+
 The [P368 depth-limited search comparison](docs/p368_search_comparison.md) wraps
 the frozen P368 policy with Modicum-style multi-valued continuation search. It
 includes private-information tests, paired head-to-head evaluation and a bounded

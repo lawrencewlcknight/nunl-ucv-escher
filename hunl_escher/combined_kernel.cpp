@@ -157,7 +157,7 @@ struct Plan {
 struct Engine {
   Pool pool;
   int H,street,average_delay,live_bank=0;
-  bool sampled_mode=false;
+  bool sampled_mode=false,discounted=false;
   Vec root_own,root_reach,workspace,chance;
   std::vector<std::unique_ptr<Table>> tables;
   std::unique_ptr<Plan> plans[53];
@@ -347,16 +347,28 @@ struct Engine {
     backward_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-backward_start).count();
     check();
   }
-  void stage_turn() {
+  template<bool DCFR> void stage_turn() {
+    // Discount the previous bank before adding this sweep's unweighted
+    // counterfactual regrets. The first sweep has an empty previous bank.
+    const double prior=double(t-1)*std::sqrt(double(t-1));
+    const double keep=prior/(prior+1.);
+    const double quadratic=double(weight)*double(weight);
     auto started=std::chrono::steady_clock::now();
     pool.each(int(staging_tiles.size()),[&](int index){
       check();auto tile=staging_tiles[index];auto tab=tables[tile.node].get();
       if(tab->accumulated_epoch!=attempts)throw std::runtime_error("incomplete full sweep");
       for(int i=tile.begin;i<tile.end;++i)for(int a=0;a<tab->A;++a) {
         int64_t j=int64_t(i)*tab->A+a;
-        volatile double rd=double(t)*tab->staged_regret()[j];
-        volatile double sa=double(weight)*tab->staged_sum()[j];
-        double r=tab->regret()[j]+rd,s=tab->sum()[j]+sa;
+        double r,s;
+        if constexpr(DCFR) {
+          const double old=tab->regret()[j];
+          r=old*(old>0.?keep:0.5)+tab->staged_regret()[j];
+          s=tab->sum()[j]+quadratic*tab->staged_sum()[j];
+        } else {
+          volatile double rd=double(t)*tab->staged_regret()[j];
+          volatile double sa=double(weight)*tab->staged_sum()[j];
+          r=tab->regret()[j]+rd;s=tab->sum()[j]+sa;
+        }
         if(!std::isfinite(r)||!std::isfinite(s))throw Nonfinite();
         tab->staged_regret()[j]=r;tab->staged_sum()[j]=s;
       }
@@ -435,7 +447,10 @@ struct Engine {
           walk(1);if(abort_after_seat==1)throw Expired();++card_finished;
           if(abort_after_card==j)throw Expired();
         }
-        if(street==2)stage_turn();
+        if(street==2) {
+          if(discounted)stage_turn<true>();
+          else stage_turn<false>();
+        }
         if(abort_after_card==48)throw Expired(); // Test hook after weighting, before bank publication.
         check();
         // Every table participates in every full-card round (or river solve).
@@ -457,9 +472,14 @@ void *hunl_combined_create(int threads,int H,int street,int delay,const double *
 }
 void hunl_combined_destroy(void *handle){delete static_cast<combined::Engine*>(handle);}
 void hunl_combined_shutdown(void *handle){static_cast<combined::Engine*>(handle)->pool.shutdown();}
+int hunl_combined_set_dcfr(void *handle) {
+  auto e=static_cast<combined::Engine*>(handle);
+  if(e->street!=2||e->sampled_mode||e->rounds||!e->tables.empty())return 2;
+  e->discounted=true;return 0;
+}
 int hunl_combined_set_sampled(void *handle) {
   auto e=static_cast<combined::Engine*>(handle);
-  if(e->street!=2||e->rounds||!e->tables.empty())return 2;
+  if(e->street!=2||e->discounted||e->rounds||!e->tables.empty())return 2;
   e->sampled_mode=true;return 0;
 }
 int hunl_combined_add_table(void *handle,int actions,int actor,const double *d,const double *r,const double *s) {
