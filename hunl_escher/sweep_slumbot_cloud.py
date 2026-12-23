@@ -37,6 +37,7 @@ AUDIT_FILES = ("benchmark/hands.jsonl",)
 DOWNLOAD_FILES = ANALYTICS_FILES
 PROTECTED_OUTPUT_URIS = (
     config.HISTORICAL_OUTPUT_URI,
+    *((config.FIRST_EXTENSION_URI,) if config.EXTEND_16K else ()),
     "gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-combined-slumbot-20261218",
     "gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-combined-search-20261218",
     "gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-compiled-slumbot-20261216",
@@ -52,7 +53,7 @@ download_policy = base.download_policy
 
 
 def download_history(root, output_uri):
-    """Read only the two staged, checksum-pinned analytical historical inputs.
+    """Read only the staged, checksum-pinned analytical historical inputs.
 
     The launcher stages generation-pinned originals. The worker independently
     validates the exact bytes before any live hands are requested. Historical
@@ -71,7 +72,7 @@ def download_history(root, output_uri):
         if actual != expected or size != config.HISTORICAL_SIZES[name]:
             raise ValueError("Historical analytical input checksum/size mismatch: " + name)
         verified[name] = dict(sha256=actual, size=size, staged_uri=staged_uri,
-            source_uri=config.HISTORICAL_OUTPUT_URI + "/benchmark/" + name,
+            source_uri=config.HISTORY_SOURCES[name],
             source_generation=config.HISTORICAL_GENERATIONS[name])
     return root, dict(status="VERIFIED", reference_run=config.REFERENCE_RUN,
         files=verified, verified_unix=time.time(),
@@ -203,7 +204,7 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
     variant = config.validate_variant(variant)
     if (workers != config.WORKERS or threads != config.SOLVER_THREADS
             or task_max_seconds != TASK_MAX_SECONDS):
-        raise ValueError("Pinned sweep Slumbot requires four workers, 12 native threads and a 21h total cap")
+        raise ValueError("Pinned sweep Slumbot requires four workers, 12 native threads and the configured task cap")
     source_uri, output_uri = source_uri.rstrip("/"), output_uri.rstrip("/")
     validate_destination(source_uri, output_uri)
     started = float(os.environ.get("SWEEP_SLUMBOT_TASK_STARTED_UNIX", time.time()))

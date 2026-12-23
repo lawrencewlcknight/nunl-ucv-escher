@@ -289,3 +289,29 @@ def test_existing_bundle_is_not_overwritten(tmp_path, launcher):
 def test_cli_requires_explicit_variant_or_submit_only(launcher, argv):
     with pytest.raises(SystemExit):
         launcher.main(argv)
+
+
+def test_combined_followup_bundle(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("HUNL_COMBINED_EXTENSION", "16k")
+    cmd = [sys.executable, "-S", "tools/launch_sweep_slumbot.py", "--variant",
+           "combined", "--output", str(tmp_path / "followup")]
+    plan = json.loads(subprocess.check_output(cmd, cwd=root))
+    assert plan["total_hands"] == plan["benchmark_design"]["confirmation_hands"] == 8000
+    assert plan["cumulative_target_hands"] == 16000
+    job = json.loads((tmp_path / "followup" / "job.json").read_text())
+    policy = job["allocationPolicy"]["instances"][0]["policy"]
+    assert policy["machineType"] == plan["machine"] == "n4d-custom-48-32768"
+    resources = job["taskGroups"][0]["taskSpec"]["computeResource"]
+    assert resources == dict(cpuMilli=48000, memoryMib=28672)
+    assert plan["memory_mib"] == 28672
+    assert len(plan["historical_objects"]) == 4
+    assert len({obj["uri"] for obj in plan["historical_objects"].values()}) == 4
+    assert plan["task_max_seconds"] >= (plan["benchmark_max_seconds"]
+        + plan["setup_max_seconds"] + plan["publication_reserve_seconds"])
+    design = plan["benchmark_design"]
+    assert not set(design["worker_seeds"]).intersection(design["historical_worker_seeds"])
+    assert design["throughput_optimizations"] and design["policy_class"] == "CombinedSearchPolicy"
+    script = (tmp_path / "followup" / "run.sh").read_text()
+    assert "env HUNL_COMBINED_EXTENSION=16k python -m hunl_escher.sweep_slumbot_cloud" in script
+    subprocess.run(["bash", "-n", str(tmp_path / "followup" / "run.sh")], check=True)

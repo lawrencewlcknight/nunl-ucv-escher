@@ -26,9 +26,8 @@ SOURCE_MANIFEST_NAME = "source_integrity.json"
 RUN_FAMILIES = ("hunl-p368-combined-slumbot-extension-", "hunl-p368-river-sweep-slumbot-")
 FROZEN_ARCHIVE_SHA256 = "58a6a4920d30761e5d8a252b5ca7defe22b2b988edfdf8a36e9e5168816b269f"
 FROZEN_OVERLAY = Path(__file__).resolve().parents[1] / "experiments/frozen/combined-slumbot-20261218-r2"
-FROZEN_FILES = ("combined_range_search.py", "combined_kernel.cpp")
-HISTORY_PREFIX = config.HISTORICAL_OUTPUT_URI + "/benchmark"
-HISTORY_OBJECTS = {name: dict(uri=HISTORY_PREFIX + "/" + name,
+FROZEN_FILES = ("combined_range_search.py", "combined_kernel.cpp", "combined_search_evaluate.py")
+HISTORY_OBJECTS = {name: dict(uri=config.HISTORY_SOURCES[name],
     generation=str(config.HISTORICAL_GENERATIONS[name]),
     size=config.HISTORICAL_SIZES[name], sha256=checksum)
     for name, checksum in config.HISTORICAL_FILES.items()}
@@ -107,7 +106,7 @@ def fixed_contract(variant):
         minimum_request_interval_seconds=.5, automatic_game_request_retries=0,
         action_seed=config.action_seed(variant),
         historical_objects=HISTORY_OBJECTS if variant == "combined" else {},
-        cumulative_target_hands=8000 if variant == "combined" else None,
+        cumulative_target_hands=(16000 if config.EXTEND_16K else 8000) if variant == "combined" else None,
         cumulative_history_is_separate_from_fresh_sample=True,
         runtime_estimate_hours=[10,12], runtime_estimate_validated=False,
         runtime_estimate_caveat="Unvalidated estimate from the previous 9.5-hour combined run; sweep-only throughput and highcpu memory bandwidth may change duration. Both jobs use the same four-by-twelve layout and 60-second decision allowance.",
@@ -116,18 +115,29 @@ def fixed_contract(variant):
         automatic_launch=False, automatic_extension=False, automatic_monitor=False,
         task_budget_includes="bootstrap, dependencies, policy download, compilation, verification, Slumbot play and publication",
         download_files=download_files(variant), private_audit_files=list(cloud.AUDIT_FILES))
+    if config.EXTEND_16K:
+        fields.update(runtime_estimate_hours=[18, 24],
+                      runtime_estimate_caveat="Extrapolated from the previous 4000-hand C4 run. N4D throughput may differ. Queue and setup are additional.")
     return fields
 
 
 def validate_plan(plan):
     variant = config.validate_variant(plan.get("variant"))
-    if any(plan.get(key) != value for key, value in fixed_contract(variant).items()):
-        raise ValueError("Prepared plan differs from the pinned sweep Slumbot 4000-hand experiment")
+    expected = fixed_contract(variant)
+    # Earlier prepared bundles already contain the pinned evaluator in their source.
+    # They predate the need to restore it from the archive during preparation.
+    if (not config.EXTEND_16K and plan.get("tested_source_verification", {}).get("source_overlays")
+            == list(FROZEN_FILES[:-1])):
+        expected["tested_source_verification"]["source_overlays"] = list(FROZEN_FILES[:-1])
+    if any(plan.get(key) != value for key, value in expected.items()):
+        raise ValueError("Prepared plan differs from the pinned sweep Slumbot experiment")
     original.validate_plan(dict(original.fixed_contract(), **{key: plan[key] for key in DESTINATION_FIELDS}))
     cloud.validate_destination(plan["source_uri"], plan["uri"])
     if plan["uri"] != OUTPUT_PREFIX + "/" + plan["job_name"]:
         raise ValueError("Sweep Slumbot output must use the fixed regional Praxis experiment bucket")
     stem = "hunl-p368-combined-slumbot-extension-" if variant == "combined" else "hunl-p368-river-sweep-slumbot-"
+    if config.EXTEND_16K and plan["job_name"] != DEFAULT_RUN_NAMES["combined"]:
+        raise ValueError("The follow-up has a dedicated job and output prefix")
     if not plan["job_name"].startswith(stem):
         raise ValueError("Job name must identify the selected sweep Slumbot variant")
 
@@ -138,6 +148,8 @@ def make_job(plan):
         "--workspace", "/workspace/sweep-slumbot", "--source-uri", plan["source_uri"],
         "--output-uri", plan["uri"], "--variant", plan["variant"], "--workers", str(config.WORKERS),
         "--threads", str(config.SOLVER_THREADS), "--task-max-seconds", str(cloud.TASK_MAX_SECONDS)]
+    if config.EXTEND_16K:
+        worker = ["env", "HUNL_COMBINED_EXTENSION=16k", *worker]
     runtime = bootstrap(worker, plan["uri"], plan["source_sha256"], parallel=False)
     runtime = runtime.replace("python3-venv procps", "python3-venv procps build-essential")
     runtime = runtime.replace("apt-get ", "apt-get -o DPkg::Lock::Timeout=600 ")
@@ -255,6 +267,9 @@ def build_bundle(output=None, *, variant, run_name=None):
         interpretation="Private 4,000-hand Slumbot benchmark with no pilot. The combined variant replicates the original r2 search and separately reports its cumulative history; river_sweep removes only the throughput-optimized kernels. Both retain the original sweep-dependent mixture, P368 on preflop/flop, full 48-card river sweeps, four-by-twelve CPU allocation and 60-second allowance. Cross-run comparisons are unpaired and the opponent version is unverified.",
         runtime_rationale="One c4-highcpu-48 provides 48 vCPUs and 96 GiB physical memory; Batch requests 90000 MiB for four concurrent private hands with 12 disjoint vCPUs each. Scoring samples total process and cgroup memory. Estimate 10–12 hours per job, with a 3-hour setup cap, 18-hour scoring cap and 21-hour task cap including a 900-second publication reserve. Run jobs sequentially to preserve aggregate API pacing. Throughput is reported without an admission threshold.",
         cleanup="Batch releases worker resources after one task. Private analytical results and token-free audits remain in Storage. No training, retries, auto launch/extension, chat monitor or leaderboard registration.")
+    if config.EXTEND_16K:
+        plan.update(interpretation="8000 fresh combined P368 hands against Slumbot. Report 16000 hands descriptively across three cohorts.",
+                    runtime_rationale=f"Four 12-vCPU workers share {config.MEMORY_MIB} MiB on one {config.MACHINE_TYPE}. Allow 3h setup, 36h play and 15 min publication.")
     validate_plan(plan)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)

@@ -15,7 +15,7 @@ def _sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _scores(report, path):
+def _scores(report, path, target):
     rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
     ordinals, sessions, scores = set(), set(), []
     for row in rows:
@@ -23,7 +23,7 @@ def _scores(report, path):
         session = (row.get("worker_id"), row.get("session_hand_id"))
         value = row.get("raw_bb")
         if (row.get("event") != "hand_result" or type(ordinal) is not int
-                or not 0 <= ordinal < config.TOTAL_HANDS or ordinal in ordinals
+                or not 0 <= ordinal < target or ordinal in ordinals
                 or any(type(item) is not int or item < 0 for item in session)
                 or session in sessions or isinstance(value, bool)
                 or not isinstance(value, (int, float)) or not math.isfinite(value)):
@@ -37,7 +37,7 @@ def _scores(report, path):
             or not isinstance(raw, list) or Counter(scores) != Counter(raw)
             or not math.isclose(sum(scores), report.get("total_winnings_bb", 0.), abs_tol=1e-8)):
         raise ValueError("Completed hand journal and report disagree")
-    if len(scores) == config.TOTAL_HANDS and ordinals != set(range(config.TOTAL_HANDS)):
+    if len(scores) == target and ordinals != set(range(target)):
         raise ValueError("Full sample must contain every reserved hand exactly once")
     return scores
 
@@ -56,53 +56,63 @@ def write_cumulative_report(benchmark_directory, historical_report_path, histori
     directory = Path(benchmark_directory)
     paths = {"report.json": Path(historical_report_path),
              "hand_results.jsonl": Path(historical_hands_path)}
+    history = [(config.REFERENCE_RUN, "")]
+    if config.EXTEND_16K:
+        history.append((config.FIRST_EXTENSION, "extension_"))
+        for name in ("report.json", "hand_results.jsonl"):
+            paths["extension_" + name] = paths[name].with_name("extension_" + name)
     for name, path in paths.items():
         if _sha(path) != config.HISTORICAL_FILES[name]:
             raise ValueError("Historical Combined analytical checksum mismatch: " + name)
-    history = json.loads(paths["report.json"].read_text())
     current = json.loads((directory / "report.json").read_text())
-    if current.get("variant") != "combined":
-        raise ValueError("Only the original Combined agent can extend its historical cohort")
-    if current.get("workers_stopped") is not True:
-        raise ValueError("Cumulative analysis requires stopped scoring workers")
-    for field in ("policy_sha256", "source_manifest_sha256", "search_config", "tested_source_sha256"):
-        if not history.get(field) or current.get(field) != history[field]:
-            raise ValueError("Combined cohort identity differs: " + field)
-    if set(current.get("worker_seeds", [])).intersection(history.get("worker_seeds", [])):
-        raise ValueError("Extension must use fresh action-sampling streams")
-    if len(current.get("worker_seeds", [])) != config.WORKERS:
-        raise ValueError("Extension action-stream provenance is missing")
-    old_scores = _scores(history, paths["hand_results.jsonl"])
-    new_scores = _scores(current, directory / "hand_results.jsonl")
-    if history.get("status") != "COMPLETE" or len(old_scores) != config.TOTAL_HANDS:
-        raise ValueError("The historical cohort must be the completed 4000-hand reference")
+    if current.get("variant") != "combined" or current.get("workers_stopped") is not True:
+        raise ValueError("Only a stopped combined run can extend the reference")
+    used_seeds = set()
+    cohorts, all_scores = [], []
+
+    def add_cohort(name, source, scores, planned, complete):
+        seeds = source.get("worker_seeds", [])
+        if (len(seeds) != config.WORKERS or len(set(seeds)) != config.WORKERS
+                or used_seeds.intersection(seeds)):
+            raise ValueError("Missing or reused action-sampling streams")
+        used_seeds.update(seeds)
+        all_scores.extend(scores)
+        cohorts.append(dict(name=name, completed_hands=len(scores), planned_hands=planned,
+            total_winnings_bb=sum(scores), complete=complete, status=source.get("status"),
+            estimate=_descriptive(scores, complete), machine=source.get("machine"),
+            memory_mib=source.get("memory_mib"), worker_seeds=seeds))
+
+    for name, prefix in history:
+        previous = json.loads(paths[prefix + "report.json"].read_text())
+        for field in ("policy_sha256", "source_manifest_sha256", "search_config", "tested_source_sha256"):
+            if not previous.get(field) or current.get(field) != previous[field]:
+                raise ValueError("Combined cohort identity differs: " + field)
+        scores = _scores(previous, paths[prefix + "hand_results.jsonl"], 4000)
+        if previous.get("status") != "COMPLETE" or len(scores) != 4000 or previous.get("unresolved_hands"):
+            raise ValueError("Each historical cohort must contain 4000 settled hands")
+        add_cohort(name, previous, scores, 4000, True)
+    planned = len(all_scores) + config.TOTAL_HANDS
+    new_scores = _scores(current, directory / "hand_results.jsonl", config.TOTAL_HANDS)
     new_complete = (len(new_scores) == config.TOTAL_HANDS and current.get("status") == "COMPLETE"
                     and not current.get("unresolved_hands"))
-    all_scores = old_scores + new_scores
-
-    def cohort(name, source, scores, complete):
-        return dict(name=name, completed_hands=len(scores), planned_hands=config.TOTAL_HANDS,
-                    total_winnings_bb=sum(scores), complete=complete, status=source.get("status"),
-                    estimate=_descriptive(scores, complete), machine=source.get("machine"),
-                    memory_mib=source.get("memory_mib"), worker_seeds=source.get("worker_seeds"))
+    add_cohort("fresh_combined_extension", current, new_scores, config.TOTAL_HANDS, new_complete)
 
     result = dict(status="COMPLETE" if new_complete else "INCOMPLETE_EXTENSION",
-        variant="combined", primary_result="The fresh 4000-hand report.json remains separate",
+        variant="combined", primary_result=f"The fresh {config.TOTAL_HANDS}-hand report.json remains separate",
         historical_source=config.HISTORICAL_OUTPUT_URI + "/benchmark",
+        historical_sources=dict(config.HISTORY_SOURCES),
         historical_sha256=dict(config.HISTORICAL_FILES),
         historical_generations=dict(config.HISTORICAL_GENERATIONS),
         extension_report_sha256=_sha(directory / "report.json"),
         extension_hands_sha256=_sha(directory / "hand_results.jsonl"),
         policy_sha256=current["policy_sha256"], search_config=current["search_config"],
-        cohorts=[cohort(config.REFERENCE_RUN, history, old_scores, True),
-                 cohort("fresh_combined_extension", current, new_scores, new_complete)],
-        completed_hands=len(all_scores), planned_hands=2 * config.TOTAL_HANDS,
+        cohorts=cohorts, completed_hands=len(all_scores), planned_hands=planned,
         total_winnings_bb=sum(all_scores), estimate=_descriptive(all_scores, new_complete),
         incomplete_sample_warning=(None if new_complete else
-            "Extension incomplete: cumulative result includes only settled new hands, not an 8000-hand completed sample"),
+            "Extension incomplete. Only settled hands are included."),
         interval_unit="Individual settled hands; independent deals across cohorts, not duplicate pairs",
         confirmatory=False, opponent_version_verified=False,
-        interpretation="Descriptive pooled performance of the same frozen policy/search configuration; different anonymous sessions, unverified opponent version and changed standard-to-highcpu hardware. Extension was selected after observing the first cohort; no prespecified 8000-hand confirmatory claim.")
+        interpretation="Descriptive pooled performance of the same frozen policy/search configuration; different anonymous sessions, unverified opponent version and different VM types across cohorts. Extensions were selected after observing earlier outcomes.")
     target = directory / "cumulative_report.json"
     temporary = target.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

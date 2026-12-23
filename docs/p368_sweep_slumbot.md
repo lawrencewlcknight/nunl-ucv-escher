@@ -26,9 +26,9 @@ do **not** introduce fixed deployment weights, card-level parallelism, balanced
 flop search or adaptive river stopping. New action-sampling seeds provide fresh
 random streams; the search seed remains `20261222`.
 
-The current working tree contains subsequent changes to two combined-solver
-files. To reproduce the historical agent, preparation overlays only
-`combined_range_search.py` and `combined_kernel.cpp` with the original archived
+The current working tree contains subsequent changes to three files.
+Preparation restores `combined_range_search.py`, `combined_kernel.cpp` and
+`combined_search_evaluate.py` from the original archived
 bytes inside each new source archive. The portable snapshots and their provenance
 are under `experiments/frozen/combined-slumbot-20261218-r2/`. Preparation verifies
 all original dependency hashes; it does not modify the working-tree solver.
@@ -118,3 +118,37 @@ unpaired comparison, not a duplicate-deal head-to-head experiment. Report
 confidence intervals, completed sample counts, errors, fallback rates, actual
 decision timings, useful solver work and memory alongside winnings. A completed
 Batch job alone does not establish that all 4,000 hands were played.
+
+
+## Further 8,000 hands with combined search
+
+Run `hunl-p368-combined-slumbot-extension-8k-20261222` evaluates the same frozen P368
+combined agent on 8,000 fresh Slumbot hands. Throughput optimisation and
+coordinated river sweeps remain enabled. The four action seeds are 36822101
+through 36822104. No network weights change. Allow 18–24 hours for scoring
+based on the previous 4,000 hands, plus queue and setup time. The hard task
+budget includes three hours for setup, up to 36 hours of scoring and 15 minutes
+for publication.
+
+The launcher pins the reports and hand journals from the original 4,000 hands
+and the 4,000-hand extension. The fresh report is the primary result.
+The descriptive cumulative report uses each of the three cohorts once,
+without feeding the previous cumulative report back into the calculation.
+Incomplete samples retain their actual settled hand counts.
+
+This extension uses one `n4d-custom-48-32768` VM with 32 GiB of RAM.
+Batch requests 28 GiB across four 12-vCPU workers, leaving 4 GiB for
+the VM and Batch agent. Compare fixed-position throughput with the C4 runs
+because CPU speed affects how many sweeps fit in the 60-second decision budget.
+
+Prepare once from the repository root using the dedicated profile.
+
+```bash
+HUNL_COMBINED_EXTENSION=16k python3 -S tools/launch_sweep_slumbot.py --variant combined --output outputs/cloud-hunl-p368-combined-slumbot-extension-8k-20261222-n4d
+```
+
+After any other sweep Slumbot job has finished, submit the prepared directory.
+
+```bash
+HUNL_COMBINED_EXTENSION=16k python3 -S tools/launch_sweep_slumbot.py --submit-prepared outputs/cloud-hunl-p368-combined-slumbot-extension-8k-20261222-n4d
+```

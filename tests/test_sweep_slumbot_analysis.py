@@ -85,3 +85,28 @@ def test_historical_tampering_rejected(tmp_path, monkeypatch):
         stream.write(" ")
     with pytest.raises(ValueError, match="checksum"):
         run(directory, history)
+
+
+@pytest.mark.parametrize("count", [8000, 30])
+def test_two_historical_cohorts_and_fresh_sample(tmp_path, monkeypatch, count):
+    directory, history, current = fixture(tmp_path, monkeypatch, count)
+    current.update(status="COMPLETE" if count == 8000 else "INCOMPLETE_TIME_LIMIT")
+    (directory / "report.json").write_text(json.dumps(current))
+    previous = json.loads((history / "report.json").read_text())
+    previous.update(worker_seeds=[30, 31, 32, 33])
+    (history / "extension_report.json").write_text(json.dumps(previous))
+    (history / "extension_hand_results.jsonl").write_bytes((history / "hand_results.jsonl").read_bytes())
+    monkeypatch.setattr(analysis.config, "EXTEND_16K", True)
+    monkeypatch.setattr(analysis.config, "TOTAL_HANDS", 8000)
+    for path in history.glob("extension_*"):
+        monkeypatch.setitem(analysis.config.HISTORICAL_FILES, path.name,
+                            hashlib.sha256(path.read_bytes()).hexdigest())
+    result = run(directory, history)
+    assert result["planned_hands"] == 16000
+    assert [c["completed_hands"] for c in result["cohorts"]] == [4000, 4000, count]
+    assert result["estimate"]["observations"] == [8000 + count]
+    assert (result["status"] == "COMPLETE") == (count == 8000)
+    current["worker_seeds"] = previous["worker_seeds"]
+    (directory / "report.json").write_text(json.dumps(current))
+    with pytest.raises(ValueError, match="reused"):
+        run(directory, history)

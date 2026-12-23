@@ -13,6 +13,11 @@
       "sha256": "71c867c4a1d492d4aa4f699804313eab5f45b93a22aa61159f41fe1a6895fd4a",
       "size": 20863,
       "archive_member": "hunl_escher/combined_kernel.cpp"
+    },
+    "combined_search_evaluate.py": {
+      "sha256": "3cff020d9ce827d509e3efb51bd57e65199ca5474a087b6f17ec1bc3b103547c",
+      "size": 28190,
+      "archive_member": "hunl_escher/combined_search_evaluate.py"
     }
   }
 }

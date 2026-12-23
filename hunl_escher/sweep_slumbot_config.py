@@ -6,6 +6,8 @@ change the frozen search seed or reuse the original benchmark's random stream.
 """
 from __future__ import annotations
 
+import os
+
 from . import combined_slumbot_config as reference
 from .card_parallel_slumbot_config import verify_source_integrity
 
@@ -33,7 +35,7 @@ MEMORY_MIB = 90000
 CPU_AFFINITY_MODE = "disjoint_12_vcpu_per_worker"
 TOTAL_HANDS = 4000
 ACTION_SEEDS = {"combined": 36821101, "river_sweep": 36821201}
-ACTION_SEED = ACTION_SEEDS["combined"]
+
 DECISION_SOFT_LIMIT_SECONDS = reference.DECISION_SOFT_LIMIT_SECONDS
 DECISION_LIMIT_SECONDS = reference.DECISION_LIMIT_SECONDS
 STARTUP_SECONDS = reference.STARTUP_SECONDS
@@ -43,6 +45,35 @@ PREFLIGHT_MAX_SECONDS = reference.PREFLIGHT_MAX_SECONDS
 BENCHMARK_SECONDS = reference.BENCHMARK_SECONDS
 TASK_MAX_SECONDS = reference.TASK_MAX_SECONDS
 PUBLICATION_RESERVE_SECONDS = reference.PUBLICATION_RESERVE_SECONDS
+# The launcher and all spawned scoring processes use the same immutable profile.
+EXTEND_16K = os.environ.get("HUNL_COMBINED_EXTENSION") == "16k"
+FIRST_EXTENSION = RUN_NAMES["combined"]
+FIRST_EXTENSION_URI = HISTORICAL_OUTPUT_URI.rsplit("/", 1)[0] + "/" + FIRST_EXTENSION
+HISTORY_SOURCES = {name: HISTORICAL_OUTPUT_URI + "/benchmark/" + name
+                   for name in HISTORICAL_FILES}
+if EXTEND_16K:
+    EXPERIMENT = "hunl_p368_combined_slumbot_8000_to_16000_v1"
+    VARIANTS = ("combined",)
+    RUN_NAMES = {"combined": "hunl-p368-combined-slumbot-extension-8k-20261222"}
+    MACHINE_TYPE = "n4d-custom-48-32768"
+    MEMORY_MIB = 28 * 1024  # Reserve 4 GiB for the OS and Batch agent.
+    TOTAL_HANDS = 8000
+    ACTION_SEEDS = {"combined": 36822101}
+    BENCHMARK_SECONDS = 36 * 3600
+    TASK_MAX_SECONDS = SETUP_MAX_SECONDS + BENCHMARK_SECONDS + PUBLICATION_RESERVE_SECONDS
+    for name, generation, size, digest in (
+        ("report.json", 1797890988581900, 434520,
+         "190cf06a28a40e93327c920dd45ca2a8cd1f8fe78c4ad5acf24ea99a5108202b"),
+        ("hand_results.jsonl", 1797890990658000, 17911074,
+         "7c234ca8f452205e03ed8b4dce84c909b0c17aeecbdad34cb3526b87eca77b8a"),
+    ):
+        key = "extension_" + name
+        HISTORY_SOURCES[key] = FIRST_EXTENSION_URI + "/benchmark/" + name
+        HISTORICAL_FILES[key] = digest
+        HISTORICAL_GENERATIONS[key] = generation
+        HISTORICAL_SIZES[key] = size
+
+ACTION_SEED = ACTION_SEEDS["combined"]
 THROUGHPUT_GATE_ENABLED = False
 SOURCE_MANIFEST_NAME = "source_integrity.json"
 TESTED_SOURCE_HASHES = dict(reference.TESTED_SOURCE_HASHES)
@@ -112,4 +143,10 @@ def experiment_design(variant="combined"):
         historical_pooling_scope=("Separate descriptive 8000-hand cumulative report from original 4000 plus new completed hands; retain the fresh standalone result and disclose changed hardware, independent sessions/deals and unverified opponent version"
                                   if combined else "Never pool sweep-only hands with combined-agent history"),
         interpretation="Fresh private absolute Slumbot benchmark. Cross-run comparison is unpaired; no causal hardware, opponent-version or exploitability claim.")
+    if EXTEND_16K:
+        result.update(confirmation_hands=TOTAL_HANDS, total_hand_cap=TOTAL_HANDS,
+            hardware_change="N4D replaces C4 with 48 vCPUs and 32 GiB RAM. Batch requests 28 GiB.",
+            compute_comparability_note="Compare fixed-position throughput across CPUs. The 60-second decision budget can yield different sweep counts.",
+            historical_worker_seeds=result["historical_worker_seeds"] + list(range(36821101, 36821105)),
+            historical_pooling_scope="Two verified 4000-hand cohorts and 8000 fresh hands. Report the fresh sample separately and the pooled 16000 descriptively.")
     return result
