@@ -46,18 +46,27 @@ BENCHMARK_SECONDS = reference.BENCHMARK_SECONDS
 TASK_MAX_SECONDS = reference.TASK_MAX_SECONDS
 PUBLICATION_RESERVE_SECONDS = reference.PUBLICATION_RESERVE_SECONDS
 # The launcher and all spawned scoring processes use the same immutable profile.
-EXTEND_16K = os.environ.get("HUNL_COMBINED_EXTENSION") == "16k"
+EXTENSION_PROFILE = os.environ.get("HUNL_COMBINED_EXTENSION", "")
+if EXTENSION_PROFILE not in ("", "16k", "resume-2550"):
+    raise ValueError("Unknown HUNL_COMBINED_EXTENSION profile")
+RESUME_16K = EXTENSION_PROFILE == "resume-2550"
+EXTEND_16K = EXTENSION_PROFILE == "16k" or RESUME_16K
 FIRST_EXTENSION = RUN_NAMES["combined"]
 FIRST_EXTENSION_URI = HISTORICAL_OUTPUT_URI.rsplit("/", 1)[0] + "/" + FIRST_EXTENSION
+INTERRUPTED_RUN = "hunl-p368-combined-slumbot-extension-8k-20261222"
+INTERRUPTED_URI = HISTORICAL_OUTPUT_URI.rsplit("/", 1)[0] + "/" + INTERRUPTED_RUN
+INTERRUPTED_ATTEMPTS = 5450
+INTERRUPTED_SETTLED = 5446
+EXTENSION_CAP = 8000
 HISTORY_SOURCES = {name: HISTORICAL_OUTPUT_URI + "/benchmark/" + name
                    for name in HISTORICAL_FILES}
 if EXTEND_16K:
     EXPERIMENT = "hunl_p368_combined_slumbot_8000_to_16000_v1"
     VARIANTS = ("combined",)
-    RUN_NAMES = {"combined": "hunl-p368-combined-slumbot-extension-8k-20261222"}
+    RUN_NAMES = {"combined": INTERRUPTED_RUN}
     MACHINE_TYPE = "n4d-custom-48-32768"
     MEMORY_MIB = 28 * 1024  # Reserve 4 GiB for the OS and Batch agent.
-    TOTAL_HANDS = 8000
+    TOTAL_HANDS = EXTENSION_CAP
     ACTION_SEEDS = {"combined": 36822101}
     BENCHMARK_SECONDS = 36 * 3600
     TASK_MAX_SECONDS = SETUP_MAX_SECONDS + BENCHMARK_SECONDS + PUBLICATION_RESERVE_SECONDS
@@ -72,6 +81,42 @@ if EXTEND_16K:
         HISTORICAL_FILES[key] = digest
         HISTORICAL_GENERATIONS[key] = generation
         HISTORICAL_SIZES[key] = size
+
+if RESUME_16K:
+    # All prior reservations count, even if no score or provider hand ID arrived.
+    EXPERIMENT = "hunl_p368_combined_slumbot_remaining_2550_v1"
+    RUN_NAMES = {"combined": INTERRUPTED_RUN + "-r2"}
+    TOTAL_HANDS = EXTENSION_CAP - INTERRUPTED_ATTEMPTS
+    ACTION_SEEDS = {"combined": 36824101}
+    BENCHMARK_SECONDS = 12 * 3600
+    TASK_MAX_SECONDS = SETUP_MAX_SECONDS + BENCHMARK_SECONDS + PUBLICATION_RESERVE_SECONDS
+    for name, generation, size, digest in (
+        ("report.json", 1798032875723547, 506733,
+         "5d120afe4d5c3a41d5d40c1b63fc7a153707fc3ecdd31fdc1e83edb54668f8f3"),
+        ("hand_results.jsonl", 1798032878558377, 24649027,
+         "8ebcf311224fdf674cdd862f6d37d4449be9aaa60dcb90b0e5bc965cd82adeac"),
+    ):
+        key = "partial_" + name
+        HISTORY_SOURCES[key] = INTERRUPTED_URI + "/benchmark/" + name
+        HISTORICAL_FILES[key] = digest
+        HISTORICAL_GENERATIONS[key] = generation
+        HISTORICAL_SIZES[key] = size
+
+
+def validate_interrupted_report(report):
+    """Require the pinned failed run and account for every open reservation."""
+    if (report.get("status") != "INCOMPLETE_PROVIDER_ERROR"
+            or report.get("error_type") != "AmbiguousOutcome"
+            or report.get("workers_stopped") is not True or report.get("variant") != "combined"
+            or report.get("total_hand_cap") != EXTENSION_CAP
+            or report.get("fresh_hand_attempts") != INTERRUPTED_ATTEMPTS
+            or report.get("completed_confirmation_hands") != INTERRUPTED_SETTLED
+            or len(report.get("unresolved_hands", [])) != INTERRUPTED_ATTEMPTS - INTERRUPTED_SETTLED
+            or report.get("worker_seeds") != list(range(36822101, 36822105))
+            or report.get("search_config") != search_configuration()
+            or INTERRUPTED_ATTEMPTS + TOTAL_HANDS != EXTENSION_CAP):
+        raise ValueError("Interrupted Slumbot report does not match the remaining attempt budget")
+
 
 ACTION_SEED = ACTION_SEEDS["combined"]
 THROUGHPUT_GATE_ENABLED = False
@@ -149,4 +194,9 @@ def experiment_design(variant="combined"):
             compute_comparability_note="Compare fixed-position throughput across CPUs. The 60-second decision budget can yield different sweep counts.",
             historical_worker_seeds=result["historical_worker_seeds"] + list(range(36821101, 36821105)),
             historical_pooling_scope="Two verified 4000-hand cohorts and 8000 fresh hands. Report the fresh sample separately and the pooled 16000 descriptively.")
+    if RESUME_16K:
+        result.update(interrupted_run=INTERRUPTED_RUN, prior_attempts=INTERRUPTED_ATTEMPTS,
+            prior_settled=INTERRUPTED_SETTLED, extension_attempt_cap=EXTENSION_CAP,
+            historical_worker_seeds=result["historical_worker_seeds"] + list(range(36822101, 36822105)),
+            historical_pooling_scope="Preserve 5446 settled hands and four unresolved reservations. Add at most 2550 new hands. The cumulative sample remains incomplete.")
     return result

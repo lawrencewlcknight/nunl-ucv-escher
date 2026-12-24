@@ -118,6 +118,9 @@ def fixed_contract(variant):
     if config.EXTEND_16K:
         fields.update(runtime_estimate_hours=[18, 24],
                       runtime_estimate_caveat="Extrapolated from the previous 4000-hand C4 run. N4D throughput may differ. Queue and setup are additional.")
+    if config.RESUME_16K:
+        fields.update(runtime_estimate_hours=[5, 7],
+                      runtime_estimate_caveat="5446 hands took 12.4 hours on this N4D layout. Queue, setup and publication are additional.")
     return fields
 
 
@@ -138,6 +141,8 @@ def validate_plan(plan):
     stem = "hunl-p368-combined-slumbot-extension-" if variant == "combined" else "hunl-p368-river-sweep-slumbot-"
     if config.EXTEND_16K and plan["job_name"] != DEFAULT_RUN_NAMES["combined"]:
         raise ValueError("The follow-up has a dedicated job and output prefix")
+    if not config.RESUME_16K and plan["job_name"] == config.INTERRUPTED_RUN + "-r2":
+        raise ValueError("The continuation requires HUNL_COMBINED_EXTENSION=resume-2550")
     if not plan["job_name"].startswith(stem):
         raise ValueError("Job name must identify the selected sweep Slumbot variant")
 
@@ -149,7 +154,7 @@ def make_job(plan):
         "--output-uri", plan["uri"], "--variant", plan["variant"], "--workers", str(config.WORKERS),
         "--threads", str(config.SOLVER_THREADS), "--task-max-seconds", str(cloud.TASK_MAX_SECONDS)]
     if config.EXTEND_16K:
-        worker = ["env", "HUNL_COMBINED_EXTENSION=16k", *worker]
+        worker = ["env", "HUNL_COMBINED_EXTENSION=" + config.EXTENSION_PROFILE, *worker]
     runtime = bootstrap(worker, plan["uri"], plan["source_sha256"], parallel=False)
     runtime = runtime.replace("python3-venv procps", "python3-venv procps build-essential")
     runtime = runtime.replace("apt-get ", "apt-get -o DPkg::Lock::Timeout=600 ")
@@ -269,7 +274,10 @@ def build_bundle(output=None, *, variant, run_name=None):
         cleanup="Batch releases worker resources after one task. Private analytical results and token-free audits remain in Storage. No training, retries, auto launch/extension, chat monitor or leaderboard registration.")
     if config.EXTEND_16K:
         plan.update(interpretation="8000 fresh combined P368 hands against Slumbot. Report 16000 hands descriptively across three cohorts.",
-                    runtime_rationale=f"Four 12-vCPU workers share {config.MEMORY_MIB} MiB on one {config.MACHINE_TYPE}. Allow 3h setup, 36h play and 15 min publication.")
+                    runtime_rationale=f"Four 12-vCPU workers share {config.MEMORY_MIB} MiB on one {config.MACHINE_TYPE}. Allow 3h setup, {config.BENCHMARK_SECONDS // 3600}h play and 15 min publication.")
+    if config.RESUME_16K:
+        plan["interpretation"] = ("Use the remaining 2550 attempts in new private sessions. Preserve the four "
+                                  "unresolved hands and report up to 15996 settled hands across four cohorts.")
     validate_plan(plan)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -315,11 +323,13 @@ def verify_bucket_location(plan):
 
 
 def verify_remote_history(plan):
-    for pin in plan["historical_objects"].values():
+    for name, pin in plan["historical_objects"].items():
         result = subprocess.run(["gcloud", "storage", "cat", pin["uri"] + "#" + pin["generation"]],
                                 check=True, capture_output=True, timeout=120)
         if len(result.stdout) != pin["size"] or hashlib.sha256(result.stdout).hexdigest() != pin["sha256"]:
             raise ValueError("Pinned historical result identity changed; no objects staged or job submitted")
+        if config.RESUME_16K and name == "partial_report.json":
+            config.validate_interrupted_report(json.loads(result.stdout))
 
 
 def submit_prepared(directory):

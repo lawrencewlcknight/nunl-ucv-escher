@@ -1,11 +1,13 @@
 """Offline multi-session accounting and out-of-process decision supervision."""
 from copy import deepcopy
+from http.client import IncompleteRead
 import json
 import multiprocessing as mp
 from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -253,6 +255,46 @@ def test_unknown_mutation_stops_every_session_without_retry_or_replacement(polic
     assert report['unresolved_hand_attempt']
     assert report['estimate'] is None or not report['estimate']['full_fixed_sample']
     assert server.maximum_active == 1
+    failure = report['provider_failure']
+    assert failure['operation'] == failed_path[1:]
+    assert (failure['session_hand_id'] is None) == (failed_path == '/new_hand')
+    assert failure['category'] == 'unknown' and failure['ambiguous'] and not failure['retried']
+    assert failure['dispatch_to_detection_seconds'] >= 0
+    assert any((row['worker_id'], row['ordinal']) == (failure['worker_id'], failure['ordinal'])
+               for row in report['unresolved_hands'])
+    assert rows(output, 'hands.jsonl')[-1]['event'] == 'provider_failure'
+    assert 'simulated lost response' not in (output / 'report.json').read_text()
+
+
+@pytest.mark.parametrize('error,category,code', [
+    (HTTPError('https://private.invalid/SECRET', 503, 'SECRET', {}, None), 'http_status', 503),
+    (HTTPError('https://private.invalid/SECRET', 429, 'SECRET', {}, None), 'http_status', 429),
+    (URLError(TimeoutError('SECRET')), 'timeout', None),
+    (ConnectionResetError('SECRET'), 'connection', None),
+    (IncompleteRead(b'SECRET'), 'http_protocol', None),
+    (json.JSONDecodeError('SECRET', 'SECRET', 0), 'invalid_response', None),
+])
+def test_failed_post_preserves_only_safe_transport_details(policy, tmp_path, error, category, code):
+    calls = []
+
+    def open_request(request, timeout):
+        calls.append(request.get_method())
+        raise error
+
+    transport = JSONTransport('https://private.invalid', min_interval=0)
+    transport.opener = SimpleNamespace(open=open_request)
+    output = tmp_path / 'failed'
+    report = run_benchmark(policy, output, smoke=True, transport=transport, _worker_target=cheap_worker)
+    assert calls == ['POST']
+    assert report['status'] == 'INCOMPLETE_PROVIDER_ERROR' and report['workers_stopped']
+    assert report['fresh_hand_attempts'] == 1 and report['completed_confirmation_hands'] == 0
+    failure = report['provider_failure']
+    assert failure['operation'] == 'new_hand' and failure['ordinal'] == 0
+    assert failure['category'] == category and failure.get('http_status') == code
+    assert failure['ambiguous'] and not failure['retried']
+    assert json.loads((output / 'report.json').read_text())['provider_failure'] == failure
+    for path in output.glob('*.json*'):
+        assert 'SECRET' not in path.read_text()
 
 
 @pytest.mark.parametrize('target', [bad_hash_worker, dead_worker])

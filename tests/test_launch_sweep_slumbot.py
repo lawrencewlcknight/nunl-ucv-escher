@@ -291,13 +291,14 @@ def test_cli_requires_explicit_variant_or_submit_only(launcher, argv):
         launcher.main(argv)
 
 
-def test_combined_followup_bundle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile,hands,files", [("16k", 8000, 4), ("resume-2550", 2550, 6)])
+def test_combined_followup_bundle(tmp_path, monkeypatch, profile, hands, files):
     root = Path(__file__).resolve().parents[1]
-    monkeypatch.setenv("HUNL_COMBINED_EXTENSION", "16k")
+    monkeypatch.setenv("HUNL_COMBINED_EXTENSION", profile)
     cmd = [sys.executable, "-S", "tools/launch_sweep_slumbot.py", "--variant",
            "combined", "--output", str(tmp_path / "followup")]
     plan = json.loads(subprocess.check_output(cmd, cwd=root))
-    assert plan["total_hands"] == plan["benchmark_design"]["confirmation_hands"] == 8000
+    assert plan["total_hands"] == plan["benchmark_design"]["confirmation_hands"] == hands
     assert plan["cumulative_target_hands"] == 16000
     job = json.loads((tmp_path / "followup" / "job.json").read_text())
     policy = job["allocationPolicy"]["instances"][0]["policy"]
@@ -305,13 +306,22 @@ def test_combined_followup_bundle(tmp_path, monkeypatch):
     resources = job["taskGroups"][0]["taskSpec"]["computeResource"]
     assert resources == dict(cpuMilli=48000, memoryMib=28672)
     assert plan["memory_mib"] == 28672
-    assert len(plan["historical_objects"]) == 4
-    assert len({obj["uri"] for obj in plan["historical_objects"].values()}) == 4
+    assert len(plan["historical_objects"]) == files
+    assert len({obj["uri"] for obj in plan["historical_objects"].values()}) == files
     assert plan["task_max_seconds"] >= (plan["benchmark_max_seconds"]
         + plan["setup_max_seconds"] + plan["publication_reserve_seconds"])
     design = plan["benchmark_design"]
     assert not set(design["worker_seeds"]).intersection(design["historical_worker_seeds"])
     assert design["throughput_optimizations"] and design["policy_class"] == "CombinedSearchPolicy"
     script = (tmp_path / "followup" / "run.sh").read_text()
-    assert "env HUNL_COMBINED_EXTENSION=16k python -m hunl_escher.sweep_slumbot_cloud" in script
+    assert f"env HUNL_COMBINED_EXTENSION={profile} python -m hunl_escher.sweep_slumbot_cloud" in script
+    if profile == "resume-2550":
+        assert plan["job_name"] == design["interrupted_run"] + "-r2"
+        assert plan["benchmark_max_seconds"] == 12 * 3600
+        assert design["prior_attempts"] + hands == design["extension_attempt_cap"] == 8000
+        assert design["prior_settled"] + hands == 7996
+        assert plan["max_retry_count"] == plan["automatic_game_request_retries"] == 0
+        assert plan["uri"].removesuffix("-r2") in plan["protected_output_uris"]
+        assert plan["historical_objects"]["partial_report.json"]["uri"].startswith(
+            plan["uri"].removesuffix("-r2") + "/benchmark/")
     subprocess.run(["bash", "-n", str(tmp_path / "followup" / "run.sh")], check=True)

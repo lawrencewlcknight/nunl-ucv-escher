@@ -39,6 +39,13 @@ def _scores(report, path, target):
         raise ValueError("Completed hand journal and report disagree")
     if len(scores) == target and ordinals != set(range(target)):
         raise ValueError("Full sample must contain every reserved hand exactly once")
+    if config.RESUME_16K:
+        attempted = report.get("fresh_hand_attempts")
+        unresolved = [row["ordinal"] for row in report.get("unresolved_hands", [])]
+        if (type(attempted) is not int or not 0 <= attempted <= target
+                or len(scores) + len(unresolved) != attempted
+                or ordinals.union(unresolved) != set(range(attempted))):
+            raise ValueError("Settled and unresolved hands do not match reservations")
     return scores
 
 
@@ -59,8 +66,11 @@ def write_cumulative_report(benchmark_directory, historical_report_path, histori
     history = [(config.REFERENCE_RUN, "")]
     if config.EXTEND_16K:
         history.append((config.FIRST_EXTENSION, "extension_"))
+    if config.RESUME_16K:
+        history.append((config.INTERRUPTED_RUN, "partial_"))
+    for _, prefix in history[1:]:
         for name in ("report.json", "hand_results.jsonl"):
-            paths["extension_" + name] = paths[name].with_name("extension_" + name)
+            paths[prefix + name] = paths[name].with_name(prefix + name)
     for name, path in paths.items():
         if _sha(path) != config.HISTORICAL_FILES[name]:
             raise ValueError("Historical Combined analytical checksum mismatch: " + name)
@@ -87,17 +97,23 @@ def write_cumulative_report(benchmark_directory, historical_report_path, histori
         for field in ("policy_sha256", "source_manifest_sha256", "search_config", "tested_source_sha256"):
             if not previous.get(field) or current.get(field) != previous[field]:
                 raise ValueError("Combined cohort identity differs: " + field)
+        if prefix == "partial_":
+            config.validate_interrupted_report(previous)
+            partial_scores = _scores(previous, paths[prefix + "hand_results.jsonl"], config.INTERRUPTED_ATTEMPTS)
+            add_cohort(name, previous, partial_scores, config.INTERRUPTED_ATTEMPTS, False)
+            continue
         scores = _scores(previous, paths[prefix + "hand_results.jsonl"], 4000)
         if previous.get("status") != "COMPLETE" or len(scores) != 4000 or previous.get("unresolved_hands"):
             raise ValueError("Each historical cohort must contain 4000 settled hands")
         add_cohort(name, previous, scores, 4000, True)
-    planned = len(all_scores) + config.TOTAL_HANDS
+    planned = sum(row["planned_hands"] for row in cohorts) + config.TOTAL_HANDS
     new_scores = _scores(current, directory / "hand_results.jsonl", config.TOTAL_HANDS)
     new_complete = (len(new_scores) == config.TOTAL_HANDS and current.get("status") == "COMPLETE"
                     and not current.get("unresolved_hands"))
     add_cohort("fresh_combined_extension", current, new_scores, config.TOTAL_HANDS, new_complete)
 
-    result = dict(status="COMPLETE" if new_complete else "INCOMPLETE_EXTENSION",
+    complete = all(row["complete"] for row in cohorts)
+    result = dict(status="COMPLETE" if complete else "INCOMPLETE_EXTENSION",
         variant="combined", primary_result=f"The fresh {config.TOTAL_HANDS}-hand report.json remains separate",
         historical_source=config.HISTORICAL_OUTPUT_URI + "/benchmark",
         historical_sources=dict(config.HISTORY_SOURCES),
@@ -107,12 +123,20 @@ def write_cumulative_report(benchmark_directory, historical_report_path, histori
         extension_hands_sha256=_sha(directory / "hand_results.jsonl"),
         policy_sha256=current["policy_sha256"], search_config=current["search_config"],
         cohorts=cohorts, completed_hands=len(all_scores), planned_hands=planned,
-        total_winnings_bb=sum(all_scores), estimate=_descriptive(all_scores, new_complete),
-        incomplete_sample_warning=(None if new_complete else
+        total_winnings_bb=sum(all_scores), estimate=_descriptive(all_scores, complete),
+        incomplete_sample_warning=(None if complete else
             "Extension incomplete. Only settled hands are included."),
         interval_unit="Individual settled hands; independent deals across cohorts, not duplicate pairs",
         confirmatory=False, opponent_version_verified=False,
         interpretation="Descriptive pooled performance of the same frozen policy/search configuration; different anonymous sessions, unverified opponent version and different VM types across cohorts. Extensions were selected after observing earlier outcomes.")
+    if config.RESUME_16K:
+        extension = partial_scores + new_scores
+        result["resumed_extension"] = dict(
+            planned_hands=config.EXTENSION_CAP, completed_hands=len(extension),
+            attempts=config.INTERRUPTED_ATTEMPTS + current["fresh_hand_attempts"],
+            prior_unresolved=config.INTERRUPTED_ATTEMPTS - config.INTERRUPTED_SETTLED,
+            continuation_complete=new_complete, total_winnings_bb=sum(extension),
+            estimate=_descriptive(extension, False))
     target = directory / "cumulative_report.json"
     temporary = target.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

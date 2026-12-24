@@ -54,6 +54,14 @@ that task cap. Slow setup or publication preparation can therefore reduce the
 available scoring time. The report distinguishes complete and partial samples.
 There are no automatic task or game-request retries.
 
+If a Slumbot POST has an uncertain outcome, the coordinator stops all four
+sessions. Check `provider_failure` in `benchmark/report.json` or
+`benchmark.provider_failure` in `cloud_status.json` for the operation, worker,
+ordinal, elapsed time to detection, failure category and any HTTP status.
+Use `unresolved_hands` to distinguish the affected request from other pending
+hands. Only settled hands count towards winnings. Count every reservation
+against the attempt cap, including unresolved hands. Never replay a lost POST.
+
 All four workers share one serialized HTTP gateway with a minimum 0.5-second
 request interval. **Run these two jobs sequentially.** The gateway limit applies
 within one job; launching both together would double the aggregate API envelope.
@@ -152,3 +160,29 @@ After any other sweep Slumbot job has finished, submit the prepared directory.
 ```bash
 HUNL_COMBINED_EXTENSION=16k python3 -S tools/launch_sweep_slumbot.py --submit-prepared outputs/cloud-hunl-p368-combined-slumbot-extension-8k-20261222-n4d
 ```
+
+## Continue the interrupted 8,000-hand extension
+
+The original job reserved 5,450 hands and settled 5,446. The continuation
+uses the remaining 2,550 reservations in fresh anonymous sessions on the
+same N4D layout. It retains the frozen solver and 60-second decision budget.
+Expected play time is about six hours, with a 12-hour play cap, three hours
+for setup and 15 minutes for publication. The launcher checks all three
+earlier cohorts against their pinned Cloud Storage generations and hashes.
+
+Prepare the new bundle once from the repository root.
+
+```bash
+HUNL_COMBINED_EXTENSION=resume-2550 python3 -S tools/launch_sweep_slumbot.py --variant combined
+```
+
+Submit the prepared continuation once.
+
+```bash
+HUNL_COMBINED_EXTENSION=resume-2550 python3 -S tools/launch_sweep_slumbot.py --submit-prepared outputs/cloud-hunl-p368-combined-slumbot-extension-8k-20261222-r2
+```
+
+The new report scores only the continuation. The cumulative report records
+the interrupted extension and its continuation together under `resumed_extension`.
+Even if the job succeeds, the four unresolved hands leave the extension
+at 7,996 settled hands and the pooled sample at 15,996 of 16,000.

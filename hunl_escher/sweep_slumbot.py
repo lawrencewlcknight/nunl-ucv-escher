@@ -7,11 +7,14 @@ is never replaced. The historical serial benchmark remains independently usable.
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from http.client import HTTPException
 import math
 import multiprocessing as mp
 import os
 from pathlib import Path
+import ssl
 import time
+from urllib.error import HTTPError, URLError
 
 import numpy as np
 
@@ -24,13 +27,37 @@ from .sweep_slumbot_config import (EXPERIMENT, WORKERS, TOTAL_HANDS, ACTION_SEED
     PREFLIGHT_MAX_SECONDS, validate_variant, action_seed)
 from .sweep_slumbot_memory import ScoringMemoryMonitor
 from .combined_affinity import apply_cpu_set
-from .api import APIError, JSONTransport, SlumbotClient
+from .api import APIError, AmbiguousOutcome, JSONTransport, SlumbotClient
 from .checkpointing import sha256_file
 from .evaluation_stats import estimate
 from .p128_benchmark import verified_candidate
 from .play import Journal
 from .remote import ProtocolError
 from .train import write_json
+
+
+def _provider_error_details(exc):
+    """Classify the pinned transport's suppressed cause without publishing its text."""
+    # JSONTransport raises from None. Python retains the original exception
+    # in __context__, which can include private URLs, tokens or response data.
+    cause = exc.__cause__ or exc.__context__
+    details = dict(ambiguous=isinstance(exc, AmbiguousOutcome), retried=False)
+    if isinstance(cause, HTTPError):
+        details["category"] = "http_status"
+        if type(cause.code) is int and 100 <= cause.code <= 599:
+            details["http_status"] = cause.code
+        return details
+    if isinstance(cause, URLError):
+        cause = cause.reason
+    for kind, category in ((TimeoutError, "timeout"), (ssl.SSLError, "tls"),
+                           (ConnectionError, "connection"), (HTTPException, "http_protocol"),
+                           (OSError, "network"), (ValueError, "invalid_response")):
+        if isinstance(cause, kind):
+            details["category"] = category
+            break
+    else:
+        details["category"] = "unknown"
+    return details
 
 
 def run_preflight(checkpoint, output, *, variant, max_seconds=PREFLIGHT_MAX_SECONDS):
@@ -477,11 +504,18 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
             decision_timing=timing_summary(slot.hand_times))
         save()
 
-    def finish_http(future, slot):
+    def finish_http(future, slot, dispatched_at):
         try:
             observe(slot, future.result())
         except APIError as exc:
             fail("INCOMPLETE_PROVIDER_ERROR", type(exc).__name__)
+            # State is cleared at reservation and remains absent until new_hand
+            # returns. Never record the POST body or retry an uncertain mutation.
+            report["provider_failure"] = dict(
+                **tags(slot), operation="new_hand" if slot.state is None else "act",
+                dispatch_to_detection_seconds=time.monotonic() - dispatched_at,
+                **_provider_error_details(exc))
+            journals["hands"].write("provider_failure", **report["provider_failure"])
         except TimeoutError as exc:
             fail("INCOMPLETE_TIME_LIMIT", type(exc).__name__)
         except (ProtocolError, ValueError, RuntimeError) as exc:
@@ -637,9 +671,9 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
                     time.sleep(.01)
                     continue
             if in_flight is not None and in_flight[0].done():
-                future, slot = in_flight
+                pending = in_flight
                 in_flight = None
-                finish_http(future, slot)
+                finish_http(*pending)
                 if report["status"] != "MAIN":
                     break
             for slot in slots:
@@ -689,7 +723,8 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
                             observation=asdict(slot.state.view))
                         operation = lambda slot=slot: slot.client.act(slot.action)
                     slot.phase = "http"
-                    in_flight = (executor.submit(operation), slot)
+                    dispatched_at = time.monotonic()
+                    in_flight = (executor.submit(operation), slot, dispatched_at)
                     break
             time.sleep(.005)
     except (KeyboardInterrupt, SystemExit):

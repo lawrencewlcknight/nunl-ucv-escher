@@ -65,6 +65,19 @@ def test_fixed_budget_and_four_workers_reach_runner(runtime, monkeypatch):
     assert verification["status"] == "VERIFIED"
 
 
+def test_provider_failure_reaches_cloud_status(runtime, monkeypatch):
+    failure = dict(operation="new_hand", category="http_status", http_status=503,
+                   worker_id=0, ordinal=5449, ambiguous=True, retried=False)
+    unresolved = [dict(worker_id=0, ordinal=5449, hand_id=None)]
+    install_benchmark(monkeypatch, lambda *a, **kw: dict(
+        status="INCOMPLETE_PROVIDER_ERROR", workers_stopped=True,
+        error_type="AmbiguousOutcome", provider_failure=failure, unresolved_hands=unresolved))
+    status = cloud.run_worker(runtime.workspace, "gs://test/source", "gs://test/output", variant="river_sweep")
+    assert status["status"] == "INCOMPLETE_PROVIDER_ERROR"
+    assert status["benchmark"]["provider_failure"] == failure
+    assert status["benchmark"]["unresolved_hands"] == unresolved
+
+
 def test_delayed_setup_reduces_allowance_and_keeps_publication_reserve(runtime, monkeypatch):
     monkeypatch.setenv("SWEEP_SLUMBOT_TASK_STARTED_UNIX", str(runtime.clock[0] - 2.9 * 3600))
     observed = []

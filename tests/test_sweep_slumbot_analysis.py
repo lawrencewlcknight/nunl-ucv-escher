@@ -110,3 +110,43 @@ def test_two_historical_cohorts_and_fresh_sample(tmp_path, monkeypatch, count):
     (directory / "report.json").write_text(json.dumps(current))
     with pytest.raises(ValueError, match="reused"):
         run(directory, history)
+
+
+@pytest.mark.parametrize("count", [2550, 25])
+def test_recovery_keeps_prior_gaps_and_counts_only_settled_hands(tmp_path, monkeypatch, count):
+    directory, history, current = fixture(tmp_path, monkeypatch, count)
+    cfg = analysis.config
+    monkeypatch.setattr(cfg, "RESUME_16K", True)
+    monkeypatch.setattr(cfg, "EXTEND_16K", True)
+    monkeypatch.setattr(cfg, "TOTAL_HANDS", 2550)
+    monkeypatch.setattr(cfg, "search_configuration", lambda: current["search_config"])
+    previous = json.loads((history / "report.json").read_text())
+    previous["fresh_hand_attempts"] = 4000
+    (history / "report.json").write_text(json.dumps(previous))
+    (history / "extension_report.json").write_text(json.dumps(dict(previous, worker_seeds=[30,31,32,33])))
+    (history / "extension_hand_results.jsonl").write_bytes((history / "hand_results.jsonl").read_bytes())
+    gaps = [5443, 5444, 5445, 5449]
+    partial = dict(previous, fresh_hand_attempts=5450, completed_confirmation_hands=5446,
+        unresolved_hands=[dict(ordinal=i) for i in gaps], total_hand_cap=8000,
+        status="INCOMPLETE_PROVIDER_ERROR", error_type="AmbiguousOutcome",
+        worker_seeds=list(range(36822101, 36822105)), total_winnings_bb=5446, raw={"main":[1]*5446})
+    (history / "partial_report.json").write_text(json.dumps(partial))
+    (history / "partial_hand_results.jsonl").write_text("".join(json.dumps(dict(
+        event="hand_result", ordinal=i, worker_id=i % 4, session_hand_id=i // 4 + 1,
+        raw_bb=1)) + "\n" for i in range(5450) if i not in gaps))
+    for path in history.iterdir():
+        monkeypatch.setitem(cfg.HISTORICAL_FILES, path.name, hashlib.sha256(path.read_bytes()).hexdigest())
+    current.update(fresh_hand_attempts=count, status="COMPLETE" if count == 2550 else "INCOMPLETE_TIME_LIMIT")
+    (directory / "report.json").write_text(json.dumps(current))
+    pooled = run(directory, history)
+    assert pooled["status"] == "INCOMPLETE_EXTENSION"
+    assert pooled["planned_hands"] == 16000 and pooled["completed_hands"] == 13446 + count
+    assert pooled["estimate"]["full_fixed_sample"] is False
+    extension = pooled["resumed_extension"]
+    assert extension["completed_hands"] == 5446 + count
+    assert extension["attempts"] == 5450 + count
+    assert extension["total_winnings_bb"] == 5446 + current["total_winnings_bb"]
+    assert extension["continuation_complete"] == (count == 2550)
+    partial["fresh_hand_attempts"] = 5446
+    with pytest.raises(ValueError, match="remaining attempt budget"):
+        cfg.validate_interrupted_report(partial)

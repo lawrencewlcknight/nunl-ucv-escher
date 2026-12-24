@@ -38,6 +38,7 @@ DOWNLOAD_FILES = ANALYTICS_FILES
 PROTECTED_OUTPUT_URIS = (
     config.HISTORICAL_OUTPUT_URI,
     *((config.FIRST_EXTENSION_URI,) if config.EXTEND_16K else ()),
+    *((config.INTERRUPTED_URI,) if config.RESUME_16K else ()),
     "gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-combined-slumbot-20261218",
     "gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-combined-search-20261218",
     "gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-compiled-slumbot-20261216",
@@ -71,6 +72,8 @@ def download_history(root, output_uri):
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual != expected or size != config.HISTORICAL_SIZES[name]:
             raise ValueError("Historical analytical input checksum/size mismatch: " + name)
+        if config.RESUME_16K and name == "partial_report.json":
+            config.validate_interrupted_report(json.loads(path.read_text()))
         verified[name] = dict(sha256=actual, size=size, staged_uri=staged_uri,
             source_uri=config.HISTORY_SOURCES[name],
             source_generation=config.HISTORICAL_GENERATIONS[name])
@@ -282,7 +285,7 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
                     key: cumulative[key] for key in (
                         "status", "completed_hands", "historical_hands", "new_hands",
                         "total_hands", "planned_hands", "total_winnings_bb", "estimate",
-                        "cohorts", "incomplete_sample_warning")
+                        "cohorts", "incomplete_sample_warning", "resumed_extension")
                     if key in cumulative}
             except Exception as exc:
                 # Preserve the fresh benchmark and its primary estimate. The
@@ -294,7 +297,8 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
                 status["analysis_error_type"] = type(exc).__name__
         status["benchmark"] = {key: report[key] for key in (
             "status", "completed_confirmation_hands", "completed_pilot_hands", "fresh_hand_attempts",
-            "unresolved_hand_attempt", "unresolved_hand_attempts", "workers", "workers_stopped",
+            "unresolved_hand_attempt", "unresolved_hand_attempts", "unresolved_hands",
+            "provider_failure", "workers", "workers_stopped",
             "search_diagnostics", "decision_timing", "completed_decision_timing", "estimate",
             "raw_estimate", "wall_seconds", "total_winnings_bb", "error_type", "reason",
             "diagnostics_incomplete", "incomplete_sample_warning", "memory_use") if key in report}
