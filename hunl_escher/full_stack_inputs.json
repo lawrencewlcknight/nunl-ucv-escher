@@ -1,0 +1,164 @@
+{
+  "cohorts": [
+    {
+      "attempts": 4000,
+      "bb": -49.0,
+      "files": {
+        "decision_times.jsonl": {
+          "generation": "1797637055072000",
+          "md5_hash": "W7z+G5P8aa8gE0vpB9IyWw==",
+          "sha256": "0b9e52ffc8d45fcac03e0a6a7650e97206751c4d4fc14a9671321f2ba1c44497",
+          "size": 3227126
+        },
+        "hand_results.jsonl": {
+          "generation": "1797637056265232",
+          "md5_hash": "9mziRsXXMzRKXlW0FxA0wQ==",
+          "sha256": "2e86e3a59ff6ad05bc876faaf2396ded984f2d0e0231ef90a9f553826e5eb9ef",
+          "size": 17866429
+        },
+        "hands.jsonl": {
+          "generation": "1797637051181734",
+          "md5_hash": "nMQfXe7vCUfPmQohkwc3nw==",
+          "sha256": "b162a4bad51f5bebf34a29be4ba63495783c5b7cce53a1031c91adab62049264",
+          "size": 13446774
+        }
+      },
+      "hands": 4000,
+      "run": "hunl-p368-combined-slumbot-20261218-r2"
+    },
+    {
+      "attempts": 4000,
+      "bb": 394.0,
+      "files": {
+        "decision_times.jsonl": {
+          "generation": "1797890989696309",
+          "md5_hash": "TvR24IQZXw+xPkmb+SUc3A==",
+          "sha256": "5c5d517ac0a2b01fa3e8b5c0f820cd6877b9c6190a97b9a73db4c7993144ec8b",
+          "size": 5158460
+        },
+        "hand_results.jsonl": {
+          "generation": "1797890990658000",
+          "md5_hash": "Uh9QwtfWQNBCwiCNiLx41Q==",
+          "sha256": "7c234ca8f452205e03ed8b4dce84c909b0c17aeecbdad34cb3526b87eca77b8a",
+          "size": 17911074
+        },
+        "hands.jsonl": {
+          "generation": "1797890990495431",
+          "md5_hash": "7w1R8TyznSN5Zb258sNS0g==",
+          "sha256": "6b390cb6ea5785a0d5d47bbda0071ed51cf59f090036cdc0b0db0d396d2b7eb7",
+          "size": 13434778
+        }
+      },
+      "hands": 4000,
+      "run": "hunl-p368-combined-slumbot-extension-20261221"
+    },
+    {
+      "attempts": 5450,
+      "bb": -3522.5,
+      "files": {
+        "decision_times.jsonl": {
+          "generation": "1798032877369361",
+          "md5_hash": "laRxAaLLI9ChoM3AO22LGw==",
+          "sha256": "a8cc52a710ea7c820c927d9302cb50002d71d09d5a400af14d96347b4cc8a96c",
+          "size": 6988841
+        },
+        "hand_results.jsonl": {
+          "generation": "1798032878558377",
+          "md5_hash": "lvSXfxPVQHSP8I++g7hfjQ==",
+          "sha256": "8ebcf311224fdf674cdd862f6d37d4449be9aaa60dcb90b0e5bc965cd82adeac",
+          "size": 24649027
+        },
+        "hands.jsonl": {
+          "generation": "1798032877576341",
+          "md5_hash": "TuylTI7lDEV2adwsjAcYoQ==",
+          "sha256": "17aeea8de1f80c0bc95d23f4808421ca068a6ab8e67868b2d0723ac5eb68ae5c",
+          "size": 18225304
+        }
+      },
+      "hands": 5446,
+      "run": "hunl-p368-combined-slumbot-extension-8k-20261222"
+    },
+    {
+      "attempts": 2062,
+      "bb": -709.0,
+      "files": {
+        "decision_times.jsonl": {
+          "generation": "1798126343918902",
+          "md5_hash": "xgvlA6mLrtRHaRicLGxxmw==",
+          "sha256": "36777ffafb64ad343afcb4545bd935280c523e0f382223d972717f41332e87fe",
+          "size": 2719834
+        },
+        "hand_results.jsonl": {
+          "generation": "1798126344747924",
+          "md5_hash": "8ijPSc13u5FMUMxJmS1k9A==",
+          "sha256": "d16542754fff0199922e37424ae46e4ce409f06d409f8b0e02ddf28f3aaa11ab",
+          "size": 9200642
+        },
+        "hands.jsonl": {
+          "generation": "1798126343956018",
+          "md5_hash": "xM2vmomPWBP4A0JMuoh9Yg==",
+          "sha256": "a3e9f8310e2e6b2ad896c7da753c98368fb185d05ee5ac278c2266cea3c034f1",
+          "size": 7046462
+        }
+      },
+      "hands": 2058,
+      "run": "hunl-p368-combined-slumbot-extension-8k-20261222-r2"
+    },
+    {
+      "attempts": 496,
+      "bb": 0.5,
+      "files": {
+        "decision_times.jsonl": {
+          "generation": "1798299468899567",
+          "md5_hash": "vW741cbqtOkUT1xlryGeEg==",
+          "sha256": "c300ec67e359b482b1233a8c2c9a378401dfd850f57e01423143aee5bc2b2e4c",
+          "size": 654612
+        },
+        "hand_results.jsonl": {
+          "generation": "1798299469303645",
+          "md5_hash": "yp2AeKT4XGfShIE2GOZQsQ==",
+          "sha256": "c0ca7cff0bbbcf9f2881b14eccdfbfabb3f9826f8585f8d89322eb35b8b59078",
+          "size": 2159200
+        },
+        "hands.jsonl": {
+          "generation": "1798299469115976",
+          "md5_hash": "/U62WZbs8kqyMT2tVJHWsA==",
+          "sha256": "ef09f5baadfc8e34ddbec150437a5b8f83bf67b00082def1a892c6f18a9c963f",
+          "size": 1741635
+        }
+      },
+      "hands": 496,
+      "run": "hunl-p368-combined-slumbot-extension-8k-20261222-r3"
+    }
+  ],
+  "policy_sha256": "7558dab48c6918b4b6d6acad29ae41069ffa9a3f8219468afb8f3d26183d7d98",
+  "search_config": {
+    "batch_size": 48,
+    "early_buckets": 128,
+    "early_iterations": 32768,
+    "early_max_mixture": 0.8,
+    "early_min_opponent_coverage": 0.5,
+    "early_min_updates": 16,
+    "early_prior_updates": 64,
+    "early_rollouts": 3,
+    "early_search_enabled": false,
+    "late_average_delay": 16,
+    "late_iterations": 1048576,
+    "late_max_mixture": 1.0,
+    "late_max_nodes": 2147483647,
+    "late_max_raises": 2,
+    "late_min_board_samples": 48,
+    "late_min_iterations": 64,
+    "late_prior_iterations": 64,
+    "max_decision_seconds": 60.0,
+    "max_memory_bytes": 17179869184,
+    "max_nodes_per_iteration": 100000,
+    "policy_cache_size": 100000,
+    "range_floor": 1e-06,
+    "river_certificate_tolerance_bb": 0.01,
+    "seed": 20261222,
+    "solver_threads": 12,
+    "turn_min_iterations": 64,
+    "turn_min_updates_per_board": 4
+  }
+}
