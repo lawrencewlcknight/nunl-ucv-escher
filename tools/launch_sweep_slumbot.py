@@ -165,12 +165,24 @@ def make_job(plan):
         "--threads", str(config.SOLVER_THREADS), "--task-max-seconds", str(cloud.TASK_MAX_SECONDS)]
     if config.EXTENSION_PROFILE:
         worker = ["env", "HUNL_COMBINED_EXTENSION=" + config.EXTENSION_PROFILE, *worker]
+    script = benchmark_script(plan, worker)
+    job = job_spec(script, plan["service_account"], boot_disk_gb=100,
+        max_run_seconds=cloud.TASK_MAX_SECONDS, labels={"purpose": "hunl-p368-sweep-slumbot"})
+    job["taskGroups"][0]["taskSpec"]["computeResource"] = dict(cpuMilli=config.CPU_MILLI, memoryMib=config.MEMORY_MIB)
+    job["allocationPolicy"]["instances"][0]["policy"]["machineType"] = config.MACHINE_TYPE
+    job["allocationPolicy"]["location"] = {"allowedLocations": ["regions/" + plan["region"]]}
+    return job, script
+
+
+def benchmark_script(plan, worker, *, upload_log=True):
+    """Bound installation and forward termination to the live coordinator."""
     runtime = bootstrap(worker, plan["uri"], plan["source_sha256"], parallel=False)
     runtime = runtime.replace("python3-venv procps", "python3-venv procps build-essential")
     runtime = runtime.replace("apt-get ", "apt-get -o DPkg::Lock::Timeout=600 ")
     runtime = runtime.replace("for attempt in 1 2 3 4;", "for attempt in 1 2;")
     runtime = runtime.replace('[ "$attempt" = 4 ]', '[ "$attempt" = 2 ]')
-    runtime = runtime.replace("gcloud storage cp /workspace/batch-run.log", "timeout 60s gcloud storage cp /workspace/batch-run.log")
+    runtime = runtime.replace("gcloud storage cp /workspace/batch-run.log",
+        "timeout 60s gcloud storage cp" + (" /workspace/batch-run.log" if upload_log else ""))
     runtime = runtime.replace("trap 'exit 143' TERM",
         "trap 'set +e; if [ -n \"${SWEEP_SLUMBOT_WORKER_PID:-}\" ]; then "
         "kill -TERM \"$SWEEP_SLUMBOT_WORKER_PID\" 2>/dev/null; "
@@ -196,12 +208,7 @@ def make_job(plan):
         "umask 077\n"
         f"timeout --signal=TERM --kill-after=15s {cloud.TASK_MAX_SECONDS - 15}s /bin/bash -s <<'HUNL_SWEEP_SLUMBOT_RUNTIME'\n"
         + runtime + "HUNL_SWEEP_SLUMBOT_RUNTIME\n")
-    job = job_spec(script, plan["service_account"], boot_disk_gb=100,
-        max_run_seconds=cloud.TASK_MAX_SECONDS, labels={"purpose": "hunl-p368-sweep-slumbot"})
-    job["taskGroups"][0]["taskSpec"]["computeResource"] = dict(cpuMilli=config.CPU_MILLI, memoryMib=config.MEMORY_MIB)
-    job["allocationPolicy"]["instances"][0]["policy"]["machineType"] = config.MACHINE_TYPE
-    job["allocationPolicy"]["location"] = {"allowedLocations": ["regions/" + plan["region"]]}
-    return job, script
+    return script
 
 
 def source_archive(repository, output):

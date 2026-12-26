@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Prepare a 2,400-hand range/DCFR screen offline. Submit only with --submit-prepared."""
+"""Prepare the range/DCFR screen or a frozen follow-up. Only --submit-prepared launches."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -10,14 +11,64 @@ import tarfile
 
 import launch_parallel_search as base
 import launch_full_root_search as archive
+from launch_sweep_slumbot import benchmark_script
 from hunl_escher import range_dcfr_cloud as cloud
+from hunl_escher import range_dcfr_extension as extension
+from hunl_escher import range_dcfr_followup as followup
+from hunl_escher import sweep_slumbot_cloud as slumbot
 
 DEFAULT_RUN_NAME = "hunl-p368-range-dcfr-search-20261222"
 DEFAULT_OUTPUT = Path("outputs") / ("cloud-" + DEFAULT_RUN_NAME)
 
 
-def fixed_contract():
+def fixed_contract(study="screen"):
     plan = base.fixed_contract()
+    if study != "screen":
+        live = study in followup.SLUMBOT_PROFILES
+        if live and slumbot.config.EXTENSION_PROFILE:
+            raise ValueError("Unset HUNL_COMBINED_EXTENSION before preparing range/DCFR Slumbot")
+        design = (slumbot.config.experiment_design("range_dcfr", range_study=study)
+                  if live else followup.design(study))
+        files = ([f for f in slumbot.DOWNLOAD_FILES if f not in
+                  ("historical_source_verification.json", "benchmark/cumulative_report.json")]
+                 if live else list(extension.ANALYTICS))
+        plan.update(study=study, experiment=design["experiment"], runtime_revision=2 if live else 1,
+            project=base.DEFAULT_PROJECT, region=base.DEFAULT_REGION,
+            service_account=base.DEFAULT_SERVICE_ACCOUNT, output_bucket=archive.OUTPUT_BUCKET,
+            bucket_location=archive.BUCKET_LOCATION, bucket_location_type="region",
+            machine=design["machine"] if live else "c4-highcpu-24",
+            cpu_milli=48000 if live else 24000, memory_mib=design["memory_mib"] if live else 44000,
+            physical_memory_gib=followup.SLUMBOT_PROFILES[study]["physical_memory_gib"] if live else 48,
+            workers=design["workers"], native_threads_per_worker=12,
+            task_max_seconds=slumbot.TASK_MAX_SECONDS if live else extension.TASK_SECONDS,
+            publication_interval_seconds=slumbot.PUBLICATION_INTERVAL if live else None,
+            publication_frequency="periodic plus final" if live else "64 complete duplicate pairs plus final",
+            task_budget_includes="Bootstrap, source and model checks, play, shutdown and publication",
+            evaluation_design=design, configurations={arm: design["search_config"] for arm in
+                (("range_dcfr",) if live else ("range_dcfr", "combined"))},
+            training=False, slumbot=live, pilot_hands=0, automatic_launch=False,
+            total_hands=followup.SLUMBOT_HANDS if live else design["fresh_hands"],
+            download_files=files, reference_inputs=followup.pins(study))
+        if live:
+            if design.get("budget_unit") != "settled_hands" or design["total_hand_cap"] != plan["total_hands"]:
+                raise ValueError("Range/DCFR Slumbot must target 4,000 settled hands")
+            plan.update(hand_assignment=design["assignment"], budget_unit=design["budget_unit"],
+                        benchmark_max_seconds=slumbot.config.BENCHMARK_SECONDS,
+                        setup_max_seconds=slumbot.SETUP_MAX_SECONDS, private_slumbot_session=True)
+            if study == "slumbot-c4":
+                # Pin all playing and scoring settings to the archived N4D launch.json.
+                comparable = {k: v for k, v in design.items() if k not in
+                              ("machine", "memory_mib", "experiment", "worker_seeds")}
+                digest = hashlib.sha256(json.dumps(comparable, sort_keys=True,
+                                                    separators=(",", ":")).encode()).hexdigest()
+                if digest != "84be12acac76df849aa054f966e9859d0dcd38f073fe98b0a602d9273c9c72c4":
+                    raise ValueError("Range/DCFR C4 settings differ from the N4D benchmark")
+                plan.update(hardware_reference=followup.RUNS["slumbot"],
+                            reference_archive_sha256="37b8d13ebbfbc25b868a73d8a64ea371a2c47713dcf957b69df566de768c3476",
+                            comparison="Independent 4000-hand C4 sample versus the N4D Range/DCFR sample")
+        else:
+            plan.update(cumulative_hands=design["cumulative_hands"], fresh_groups=design["fresh_pairs"])
+        return plan
     plan.update(experiment=cloud.EXPERIMENT, runtime_revision=1, project=base.DEFAULT_PROJECT,
         service_account=base.DEFAULT_SERVICE_ACCOUNT, region=base.DEFAULT_REGION,
         output_bucket=archive.OUTPUT_BUCKET, bucket_location=archive.BUCKET_LOCATION,
@@ -35,30 +86,52 @@ def fixed_contract():
 
 
 def validate_plan(plan):
-    if any(plan.get(k) != v for k, v in fixed_contract().items()):
+    study = plan.get("study", "screen")
+    if any(plan.get(k) != v for k, v in fixed_contract(study).items()):
         raise ValueError("Prepared range/DCFR contract changed")
     base.validate_plan(archive.original_plan(plan))
+    if study != "screen":
+        if (plan["job_name"] != followup.RUNS[study]
+                or plan["uri"] != followup.ROOT + followup.RUNS[study]):
+            raise ValueError("Use the dedicated range/DCFR follow-up job name and destination")
+        return
     if (plan['uri'] != base.DEFAULT_BUCKET + "/" + plan["job_name"]
             or not plan["uri"].startswith(cloud.PREFIX)):
         raise ValueError("Use a new range/DCFR experiment prefix")
 
 
-def make_job(plan):
-    validate_plan(plan)
-    worker = ["python", "-m", "hunl_escher.range_dcfr_cloud", "--workspace", "/workspace/range-dcfr",
-              "--source-uri", plan["source_uri"], "--output-uri", plan["uri"]]
+def match_script(plan, worker):
     runtime = base.bootstrap(worker, plan["uri"], plan["source_sha256"], parallel=False)
     runtime = runtime.replace("python3-venv procps", "python3-venv procps build-essential")
     runtime = runtime.replace("apt-get ", "apt-get -o DPkg::Lock::Timeout=600 ")
     runtime = runtime.replace("gcloud storage cp /workspace/batch-run.log /workspace/batch-exit.json",
                               "timeout 45s gcloud storage cp /workspace/batch-exit.json")
-    script = ("set -Eeuo pipefail\n"
+    return ("set -Eeuo pipefail\n"
               'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"\n'
               'export RANGE_DCFR_STARTED="$(date +%s)"\numask 077\n'
-              f"timeout --signal=TERM --kill-after=15s {cloud.TASK_SECONDS-30}s "
+              f"timeout --signal=TERM --kill-after=15s {plan['task_max_seconds']-30}s "
               "/bin/bash -s <<'RANGE_DCFR_RUNTIME'\n" + runtime + "RANGE_DCFR_RUNTIME\n")
+
+
+def make_job(plan):
+    validate_plan(plan)
+    study = plan.get("study", "screen")
+    module = ("sweep_slumbot_cloud" if plan["slumbot"] else
+              {"screen": "range_dcfr_cloud", "extension": "range_dcfr_extension"}[study])
+    worker = ["python", "-m", "hunl_escher." + module, "--workspace", "/workspace/range-dcfr",
+              "--source-uri", plan["source_uri"], "--output-uri", plan["uri"]]
+    if plan["slumbot"]:
+        if study == "slumbot-c4":
+            worker = ["env", "HUNL_RANGE_DCFR_SLUMBOT=" + study, *worker]
+        worker.extend(["--variant", "range_dcfr", "--workers", str(plan["workers"]),
+                       "--threads", str(plan["native_threads_per_worker"]),
+                       "--task-max-seconds", str(plan["task_max_seconds"])])
+        script = benchmark_script(plan, worker, upload_log=False)
+    else:
+        script = match_script(plan, worker)
     job = base.job_spec(script, plan["service_account"], boot_disk_gb=100,
-        max_run_seconds=cloud.TASK_SECONDS, labels={"purpose": "hunl-p368-range-dcfr-search"})
+        max_run_seconds=plan["task_max_seconds"], labels={"purpose": "hunl-p368-range-dcfr-" +
+            ("search" if study == "screen" else study)})
     job["taskGroups"][0]["taskSpec"]["computeResource"] = dict(
         cpuMilli=plan["cpu_milli"], memoryMib=plan["memory_mib"])
     job["allocationPolicy"]["instances"][0]["policy"]["machineType"] = plan["machine"]
@@ -66,30 +139,54 @@ def make_job(plan):
     return job, script
 
 
-def verify_archive(path):
+def verify_archive(path, study="screen"):
     archive.verify_source_archive(path)
     with tarfile.open(path) as bundle:
         for module in ("cloud", "search", "model", "evaluate"):
             bundle.getmember("hunl_escher/range_dcfr_" + module + ".py")
         if b"hunl_combined_set_dcfr" not in bundle.extractfile("hunl_escher/combined_kernel.cpp").read():
             raise ValueError("Missing native DCFR implementation")
+        if study != "screen":
+            bundle.getmember("hunl_escher/range_dcfr_followup.py")
+            bundle.getmember("hunl_escher/range_dcfr_extension.py" if study == "extension"
+                             else "hunl_escher/sweep_slumbot_cloud.py")
+            frozen = dict(followup.FROZEN)
+            if study == "slumbot-c4":
+                frozen.update(followup.N4D_SLUMBOT_FILES)
+            for name, digest in frozen.items():
+                if hashlib.sha256(bundle.extractfile("hunl_escher/" + name).read()).hexdigest() != digest:
+                    raise ValueError("Frozen range/DCFR source mismatch: " + name)
 
 
-def build_bundle(output=DEFAULT_OUTPUT, *, run_name=DEFAULT_RUN_NAME):
-    plan = dict(fixed_contract(), job_name=run_name, uri=base.DEFAULT_BUCKET+"/"+run_name,
+def submission_commands(directory, plan):
+    commands = base.submission_commands(directory, plan)
+    study = plan.get("study", "screen")
+    if study == "screen":
+        return commands
+    # Copy exact historical generations server-side. No weights are downloaded locally.
+    sources = [["gcloud", "storage", "cp", "--if-generation-match=0",
+                pin["uri"] + "#" + pin["generation"], plan["uri"] + "/inputs/range-dcfr/" + name]
+               for name, pin in followup.pins(study).items()]
+    return commands[:-1] + sources + commands[-1:]
+
+
+def build_bundle(output=None, *, run_name=None, study="screen"):
+    run_name = run_name or (DEFAULT_RUN_NAME if study == "screen" else followup.RUNS[study])
+    output = output or Path("outputs")/("cloud-"+run_name)
+    plan = dict(fixed_contract(study), job_name=run_name, uri=base.DEFAULT_BUCKET+"/"+run_name,
                 source_sha256="0"*64)
     validate_plan(plan)
     directory = Path(output).resolve()
     directory.mkdir(parents=True, exist_ok=False)
     path = directory/"source.tar.gz"
     archive.source_archive(Path(__file__).resolve().parents[1], path)
-    verify_archive(path)
+    verify_archive(path, study)
     plan["source_sha256"] = base.digest(path)
     job, script = make_job(plan)
     (directory/"run.sh").write_text(script)
     (directory/"job.json").write_text(json.dumps(job, indent=2)+"\n")
     plan["job_sha256"] = base.digest(directory/"job.json")
-    plan["commands"] = base.submission_commands(directory, plan)
+    plan["commands"] = submission_commands(directory, plan)
     plan["plan_sha256"] = base.plan_digest(plan)
     (directory/"launch.json").write_text(json.dumps(plan, indent=2)+"\n")
     return plan
@@ -102,9 +199,9 @@ def validate_prepared(directory):
     if (base.plan_digest(plan) != plan["plan_sha256"]
             or base.digest(directory/"source.tar.gz") != plan["source_sha256"]
             or base.digest(directory/"job.json") != plan["job_sha256"]
-            or base.submission_commands(directory, plan) != plan["commands"]):
+            or submission_commands(directory, plan) != plan["commands"]):
         raise ValueError("Prepared bundle changed")
-    verify_archive(directory/"source.tar.gz")
+    verify_archive(directory/"source.tar.gz", plan.get("study", "screen"))
     job, script = make_job(plan)
     if job != json.loads((directory/"job.json").read_text()) or script != (directory/"run.sh").read_text():
         raise ValueError("Job differs from fixed configuration")
@@ -117,9 +214,22 @@ def submit_prepared(directory):
     base.verify_remote_manifest(plan)
     result = subprocess.run(["gcloud", "batch", "jobs", "list", "--project", plan["project"],
         "--location", plan["region"], "--format=json"], check=True, capture_output=True, text=True, timeout=120)
-    if any(row["name"].split("/")[-1] == plan["job_name"] for row in json.loads(result.stdout)):
-        raise ValueError("Duplicate Batch job")
+    for row in json.loads(result.stdout):
+        name = row["name"].split("/")[-1]
+        if name == plan["job_name"]:
+            raise ValueError("Duplicate Batch job")
+        if (plan["slumbot"] and "slumbot" in name
+                and row.get("status", {}).get("state") not in {"SUCCEEDED", "FAILED", "DELETED"}):
+            raise ValueError("Slumbot job still active: " + name)
     base.verify_empty_prefix(plan)
+    if "study" in plan:
+        for pin in followup.pins(plan["study"]).values():
+            result = subprocess.run(["gcloud", "storage", "objects", "describe",
+                pin["uri"] + "#" + pin["generation"], "--format=json"],
+                check=True, capture_output=True, text=True, timeout=120)
+            metadata = json.loads(result.stdout)
+            if str(metadata["generation"]) != pin["generation"] or int(metadata["size"]) != pin["size"]:
+                raise ValueError("Pinned range/DCFR input changed before staging")
     for command in plan["commands"]:
         subprocess.run(command, check=True, timeout=300)
     return plan
@@ -127,17 +237,17 @@ def submit_prepared(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--study", choices=("screen", *followup.RUNS))
     parser.add_argument("--run-name")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--submit-prepared", type=Path)
     args = parser.parse_args()
     if args.submit_prepared:
-        if args.run_name or args.output:
+        if args.run_name or args.output or args.study:
             parser.error("Submission accepts only --submit-prepared")
         plan = submit_prepared(args.submit_prepared)
     else:
-        name = args.run_name or DEFAULT_RUN_NAME
-        plan = build_bundle(args.output or Path("outputs")/("cloud-"+name), run_name=name)
+        plan = build_bundle(args.output, run_name=args.run_name, study=args.study or "screen")
     print(json.dumps(plan, indent=2))
 
 

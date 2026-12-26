@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 
 from . import combined_slumbot_config as reference
+from . import range_dcfr_followup as dcfr
 from .card_parallel_slumbot_config import verify_source_integrity
 
 EXPERIMENT = "hunl_p368_sweep_slumbot_replication_4000_v1"
@@ -156,40 +157,63 @@ REFERENCE_POSITION_RATES = dict(reference.REFERENCE_POSITION_RATES)
 
 
 def validate_variant(variant):
+    if variant == "range_dcfr" and not EXTENSION_PROFILE:
+        return variant
     if not isinstance(variant, str) or variant not in VARIANTS:
-        raise ValueError("Variant must be 'combined' or 'river_sweep'")
+        raise ValueError("Variant is unknown or incompatible with this Slumbot study")
     return variant
 
 
+def dcfr_study():
+    """The coordinator and every spawned scoring worker inherit the same profile."""
+    study = os.environ.get("HUNL_RANGE_DCFR_SLUMBOT", "slumbot")
+    if study not in dcfr.SLUMBOT_PROFILES:
+        raise ValueError("Unknown Range/DCFR Slumbot study")
+    return study
+
+
 def action_seed(variant="combined"):
-    return ACTION_SEEDS[validate_variant(variant)]
+    variant = validate_variant(variant)
+    if variant == "range_dcfr":
+        return dcfr.SLUMBOT_PROFILES[dcfr_study()]["action_seed"]
+    return ACTION_SEEDS[variant]
 
 
 def search_configuration(variant="combined"):
-    """Exactly the r2 values for both policies; no new weighting or early search."""
-    validate_variant(variant)
+    """Use the settings from the corresponding head-to-head experiment."""
+    if validate_variant(variant) == "range_dcfr":
+        return dcfr.search_configuration()
     return reference.search_configuration()
 
 
 def verify_tested_sources(variant=None, package=None):
-    """Require archived original bytes, including the pre-card-parallel kernel."""
+    """Require the archived solver sources for this specific policy."""
     if variant is not None:
         validate_variant(variant)
+    if variant == "range_dcfr":
+        return dcfr.verify_sources(package)
     verified = reference.verify_tested_sources(package)
     return dict(verified, reference_slumbot_run=REFERENCE_RUN,
                 verification_scope="Original combined and river-sweep source bytes; no throughput edits in the sweep-only variant")
 
 
-def experiment_design(variant="combined"):
-    result = _variant_design(variant)
+def experiment_design(variant="combined", *, range_study=None):
+    result = _variant_design(variant, range_study=range_study)
     result.update(provider_failure_limit=3, budget_unit="settled_hands",
         assignment="Each discarded hand frees a place for a fresh deal with a new attempt ordinal.",
         parallel_session_note="Four workers share a paced HTTP transport. Discard isolated ambiguous hands and start a fresh anonymous session on that worker. Stop after three provider failures without a settlement, on rate limits or on certificate errors.")
     return result
 
 
-def _variant_design(variant):
+def _variant_design(variant, *, range_study=None):
     variant = validate_variant(variant)
+    if variant == "range_dcfr":
+        study = dcfr_study() if range_study is None else range_study
+        if study not in dcfr.SLUMBOT_PROFILES:
+            raise ValueError("Unknown Range/DCFR Slumbot study")
+        return dcfr.design(study)
+    if range_study is not None:
+        raise ValueError("Range/DCFR study supplied to another agent")
     combined = variant == "combined"
     result = reference.experiment_design()
     result.update(experiment=EXPERIMENT, variant=variant,

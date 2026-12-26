@@ -94,7 +94,7 @@ def test_fixture_and_production_search_seed_provenance_are_explicit(variant,tmp_
     measurement,cpus=fixture(variant)
     checkpoint=tmp_path/'fixture.pkl'
     checkpoint.write_bytes(b'checkpoint fixture; no model loading')
-    monkeypatch.setattr(preflight,'verify_tested_sources',lambda: {'status':'VERIFIED'})
+    monkeypatch.setattr(preflight,'verify_tested_sources',lambda variant: {'status':'VERIFIED'})
     monkeypatch.setattr(preflight,'allocate_cpu_sets',lambda *_:cpus)
     observed={}
 

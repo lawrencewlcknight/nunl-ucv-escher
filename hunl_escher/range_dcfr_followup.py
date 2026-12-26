@@ -1,4 +1,4 @@
-"""Frozen inputs and design for the two P368 range/DCFR follow-ups (stdlib only)."""
+"""Frozen inputs and design for the P368 range/DCFR follow-ups (stdlib only)."""
 from __future__ import annotations
 
 import hashlib
@@ -11,7 +11,8 @@ from .full_root_cloud import policy_configurations
 REFERENCE = "hunl-p368-range-dcfr-search-20261222"
 ROOT = "gs://praxis-citron-391817-fhp-escher-results/hunl/"
 RUNS = {"extension": "hunl-p368-range-dcfr-extension-20261226",
-        "slumbot": "hunl-p368-range-dcfr-slumbot-20261226"}
+        "slumbot": "hunl-p368-range-dcfr-slumbot-20261226",
+        "slumbot-c4": "hunl-p368-range-dcfr-slumbot-c4-20261226"}
 ORIGINAL_PAIRS = 1200
 TARGET_PAIRS = 4000
 FRESH_PAIRS = TARGET_PAIRS - ORIGINAL_PAIRS
@@ -19,6 +20,21 @@ SLUMBOT_HANDS = 4000
 SLUMBOT_MACHINE = "n4d-custom-48-32768"
 SLUMBOT_MEMORY_MIB = 28672
 ACTION_SEED = 36826101
+SLUMBOT_PROFILES = {
+    "slumbot": dict(machine=SLUMBOT_MACHINE, memory_mib=SLUMBOT_MEMORY_MIB,
+                    physical_memory_gib=32, action_seed=ACTION_SEED),
+    "slumbot-c4": dict(machine="c4-highcpu-48", memory_mib=90000,
+                       physical_memory_gib=96, action_seed=36827201),
+}
+# Independent of the 26 shared solver and model pins below. These files are
+# from the actual N4D private match and include its interrupted-hand handling.
+N4D_SLUMBOT_FILES = {
+    "combined_affinity.py": "4544087547fd53843ef5aa7c261ee21c80efc01d2a3e07dcdcf2fd1df4881508",
+    "sweep_slumbot.py": "1c1a4d182236e09fb941acd75b995c31383dcbc112dbf577a3ce17930489d548",
+    "sweep_slumbot_policy.py": "4e43f32cef74aab7038160f98b2443b0ff07f238108229d017dc9121722a5843",
+    "sweep_slumbot_preflight.py": "db89856fd2e519fdbd5d861ffb6d29f9a76c31b29713ede2247a74000f73259d",
+    "sweep_slumbot_memory.py": "df818fd63b1fe05cf7292bde22653a341d6c6838b016ea12e0da3b913dffbc70",
+}
 WEIGHT = .875
 SEARCH_SEED = 20270104
 SOURCE_FILES = {
@@ -120,8 +136,8 @@ def search_configuration():
 
 
 def design(study):
-    external = study == "slumbot"
-    result = dict(experiment="hunl_p368_range_dcfr_" + study + "_v1",
+    external = study in SLUMBOT_PROFILES
+    result = dict(experiment="hunl_p368_range_dcfr_" + study.replace("-", "_") + "_v1",
         reference_run=REFERENCE, candidate="RangeDCFRPolicy",
         policy_sha256=benchmark_profile(368)["policy_sha256"], training=False,
         model_inputs=pins(study), opponent_model_weight=WEIGHT,
@@ -134,12 +150,14 @@ def design(study):
         search_config=search_configuration(), native_threads_per_worker=12,
         workers=4 if external else 2, pilot_hands=0, automatic_retries=0)
     if external:
+        profile = SLUMBOT_PROFILES[study]
+        first_seed = profile["action_seed"]
         result.update(variant="range_dcfr", private_slumbot_session=True, anonymous_session=True,
             throughput_optimizations=True, river_card_parallelism=False, historical_combined_pooling=False,
             policy_class="RangeDCFRPolicy", solver_class="DiscountedTurn",
-            control="Slumbot", machine=SLUMBOT_MACHINE, machine_vcpus=48, cpu_milli=48000,
-            memory_mib=SLUMBOT_MEMORY_MIB, total_native_threads=48, session_count=4,
-            worker_seeds=list(range(ACTION_SEED, ACTION_SEED+4)), total_hand_cap=SLUMBOT_HANDS,
+            control="Slumbot", machine=profile["machine"], machine_vcpus=48, cpu_milli=48000,
+            memory_mib=profile["memory_mib"], total_native_threads=48, session_count=4,
+            worker_seeds=list(range(first_seed, first_seed+4)), total_hand_cap=SLUMBOT_HANDS,
             confirmation_hands=SLUMBOT_HANDS, decision_soft_limit_seconds=60,
             decision_limit_seconds=75, request_timeout_seconds=180,
             max_concurrent_http_requests=1, minimum_request_interval_seconds=.5,

@@ -69,7 +69,7 @@ def test_exact_policy_adapter_commits_p368_on_expired_search(
     from hunl_escher.modicum import public_context
     from test_advanced_search import position
 
-    monkeypatch.setattr(sweep_slumbot_policy, 'verify_tested_sources', lambda: None)
+    monkeypatch.setattr(sweep_slumbot_policy, 'verify_tested_sources', lambda variant: None)
     agent = sweep_slumbot_policy.SweepSearchAgent(
         variant=variant, checkpoint=policy / 'P368.pkl')
     view = position(3).decision_view()
@@ -116,7 +116,7 @@ def test_exact_policy_adapter_rejects_action_at_independent_stop_limit(
         policy, monkeypatch, variant, elapsed):
     from hunl_escher import advanced_slumbot, sweep_slumbot_policy
 
-    monkeypatch.setattr(sweep_slumbot_policy, 'verify_tested_sources', lambda: None)
+    monkeypatch.setattr(sweep_slumbot_policy, 'verify_tested_sources', lambda variant: None)
     agent = sweep_slumbot_policy.SweepSearchAgent(
         variant=variant, checkpoint=policy / 'P368.pkl')
     clock, records = [0.], []

@@ -134,3 +134,97 @@ if not files:
 subprocess.run(["gcloud", "storage", "cp", *files, str(out)], check=True)
 PY
 ```
+
+## Frozen follow-up experiments
+
+All three jobs reuse the exact P368 checkpoint and the calibrated opponent model
+from `hunl-p368-range-dcfr-search-20261222`. The launcher stages the original
+object generations within Cloud Storage. The workers check their sizes and
+SHA-256 digests, the original quality checks and the 0.875 calibration weight
+before play. The auxiliary model stays frozen. There are no pilot hands.
+
+| Study | New play | Machine | Concurrency | Task cap |
+| --- | ---: | --- | --- | ---: |
+| `extension` | 2,800 seat-swapped pairs (5,600 hands) | `c4-highcpu-24`, 48 GiB | 2 × 12 vCPUs | 56 hours |
+| `slumbot` | 4,000 settled private hands | `n4d-custom-48-32768`, 32 GiB | 4 × 12 vCPUs | 21 hours |
+| `slumbot-c4` | 4,000 settled private hands | `c4-highcpu-48`, 96 GiB | 4 × 12 vCPUs | 21 hours |
+
+All run in `praxis-citron-391817`, `us-central1`. Submission verifies that
+the results bucket is regional `europe-west1`. Task caps cover setup, scoring
+and publication. Use one submission per job. The extension can run independently.
+The launcher refuses either private benchmark while another Slumbot
+job is active in the project and region.
+
+### Extend the match against Combined
+
+Keep the original deal seed and use IDs 1200 through 3999. The original
+journal must contain both seats for each ID from 0 through 1199, and its
+score must match the original report. The new `main.jsonl` and `report.json`
+cover only the fresh sample. `cumulative_report.json` recomputes the estimate
+and 95% Student interval from all completed pair returns across both cohorts.
+Use the fresh result to assess replication. The original result informed
+the decision to extend, so the pooled result is descriptive. Unfinished
+pairs receive no score.
+
+### Transfer to Slumbot
+
+The four anonymous sessions share one paced HTTP client. Each decision
+retains the original 60-second search allowance including finalisation,
+the P368 fallback and a separate 75-second watchdog. An isolated ambiguous
+response retires that session. The discarded hand receives no score. A fresh
+deal takes its place so the target remains 4,000 settled hands. The report
+records every discarded attempt. The runner never resends an uncertain action.
+For example, three isolated discards require 4,003 attempts to score 4,000 hands.
+Rate limits, certificate errors, explicit API rejections and three consecutive
+provider failures without settlement stop the benchmark. The deadline still applies.
+
+The preflight requires actual discounted turn search on each worker and
+checks the native backend, full 48-card updates, legal actions and
+consistency with the strategy committed for range updates.
+
+The opponent model was trained on Combined. Supported late-street actions
+use its calibrated predictions. Unsupported situations retain P368, and
+off-menu raises retain the original likelihood interpolation with exact
+public chip amounts. Inspect `benchmark/report.json` for settled hands,
+winnings and uncertainty. `benchmark/decision_times.jsonl` records search use,
+solver work and counts of learned, unsupported and off-menu updates.
+There is no access to Slumbot's strategy for a direct range accuracy audit.
+Do not pool these hands with the Combined match or earlier Slumbot agents.
+
+### Replicate the Range/DCFR match on C4
+
+The `slumbot-c4` study uses one `c4-highcpu-48` with a Batch request of
+90,000 MiB (87.9 GiB), matching the earlier Combined C4 layout. The run
+has its own results prefix. It does not modify or depend on the N4D outputs.
+The launcher checks the benchmark settings against the archived N4D plan
+and verifies the solver, scoring, affinity and preflight source files.
+The new sessions use action seeds 36827201–36827204. The search seed
+remains 20270104. Play has an 18-hour limit within the 21-hour task cap.
+
+Compare the two Range/DCFR scores separately in bb/100 and inspect the
+uncertainty on their difference using independent hands. Check the same
+public preflight positions, completed sweeps, decision latencies, memory use,
+fallback frequency and discarded attempts. Different deals, dates and
+sessions limit how much of any difference can be attributed to hardware.
+
+### Prepare and submit
+
+Run only the preparation command for the desired study from the repository
+root. Skip it if its bundle already exists.
+
+```bash
+python3 -S tools/launch_range_dcfr_search.py --study extension
+python3 -S tools/launch_range_dcfr_search.py --study slumbot
+python3 -S tools/launch_range_dcfr_search.py --study slumbot-c4
+```
+
+Submit only the desired prepared job. Each command starts a billable task.
+
+```bash
+python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hunl-p368-range-dcfr-extension-20261226
+python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hunl-p368-range-dcfr-slumbot-20261226
+python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hunl-p368-range-dcfr-slumbot-c4-20261226
+```
+
+The `download_files` list in each `launch.json` contains the analytical files.
+Keep the `benchmark/` subdirectory when downloading the Slumbot results.

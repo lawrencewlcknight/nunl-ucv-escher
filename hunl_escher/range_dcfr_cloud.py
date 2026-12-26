@@ -69,13 +69,14 @@ def _worker(pipe, cpus, checkpoint, stage, assets, deadline):
         pipe.close()
 
 
-def parallel(stage, count, checkpoint, assets, deadline, consume, report):
+def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, first_id=0):
     from .combined_affinity import allocate_cpu_sets
     from .sweep_weight_evaluate import _stop
     context = mp.get_context("spawn")
     processes, channels, active = [], [], {}
     report["workers_stopped"] = False
-    next_id = 0
+    next_id = first_id
+    end_id = first_id + count
     if count < 2:
         raise ValueError("Both workers require work")
     try:
@@ -102,14 +103,14 @@ def parallel(stage, count, checkpoint, assets, deadline, consume, report):
                 index = active.pop(pipe)
                 if record.get("index", record.get("group_id")) != index:
                     raise RuntimeError("Unexpected worker index")
-                if next_id < count and time.monotonic() < deadline:
+                if next_id < end_id and time.monotonic() < deadline:
                     active[pipe] = next_id
                     pipe.send(next_id)
                     next_id += 1
                 consume(record)
                 if record.get("error"):
                     raise RuntimeError(record["error"])
-        if next_id != count:
+        if next_id != end_id:
             raise TimeoutError("Partial stage")
     finally:
         report["interrupted_stage"] = stage if active else None

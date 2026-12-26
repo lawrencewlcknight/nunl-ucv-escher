@@ -131,7 +131,7 @@ def ensure_setup_report(output, status):
     if not (directory / "design.json").exists():
         write_json(directory / "design.json", config.experiment_design(variant))
     entered = bool(status.get("benchmark_entered", False))
-    write_json(directory / "report.json", dict(experiment=EXPERIMENT,
+    write_json(directory / "report.json", dict(experiment=status.get("experiment", EXPERIMENT),
         status=status["status"], variant=variant, play_started=None if entered else False, completed_pilot_hands=0,
         completed_confirmation_hands=None if entered else 0,
         fresh_hand_attempts=None if entered else 0,
@@ -148,7 +148,8 @@ def publication(workspace, output_uri, *, variant="combined", interval=PUBLICATI
     root.mkdir(parents=True, exist_ok=False)
     output = root / "results"
     output.mkdir()
-    status = dict(status="PREPARING", experiment=EXPERIMENT, variant=variant, output_uri=output_uri,
+    status = dict(status="PREPARING", experiment=config.experiment_design(variant)["experiment"],
+                  variant=variant, output_uri=output_uri,
                   publication_interval_seconds=interval)
     stop = threading.Event()
 
@@ -213,6 +214,12 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
         raise ValueError("Pinned sweep Slumbot requires four workers, 12 native threads and the configured task cap")
     source_uri, output_uri = source_uri.rstrip("/"), output_uri.rstrip("/")
     validate_destination(source_uri, output_uri)
+    design = config.experiment_design(variant)
+    if variant == "range_dcfr":
+        from . import range_dcfr_followup as dcfr
+        study = config.dcfr_study()
+        if output_uri != dcfr.ROOT + dcfr.RUNS[study]:
+            raise ValueError("Only the dedicated range/DCFR Slumbot destination is allowed")
     started = float(os.environ.get("SWEEP_SLUMBOT_TASK_STARTED_UNIX", time.time()))
     if not math.isfinite(started) or started > time.time() + 1:
         raise ValueError("Invalid Batch task start timestamp")
@@ -223,12 +230,12 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
             benchmark_max_seconds=config.BENCHMARK_SECONDS,
             setup_max_seconds=SETUP_MAX_SECONDS, setup_deadline_unix=setup_deadline,
             publication_reserve_seconds=PUBLICATION_RESERVE_SECONDS,
-            machine=config.MACHINE_TYPE, machine_vcpus=config.MACHINE_VCPUS,
-            cpu_milli=config.CPU_MILLI, memory_mib=config.MEMORY_MIB,
+            machine=design["machine"], machine_vcpus=config.MACHINE_VCPUS,
+            cpu_milli=config.CPU_MILLI, memory_mib=design["memory_mib"],
             cpu_affinity_mode=config.CPU_AFFINITY_MODE,
             total_native_threads=workers * threads,
             workers=workers, native_threads_per_worker=threads, torch_threads_per_worker=1,
-            design=config.experiment_design(variant))
+            design=design)
 
         def expired():
             if time.time() >= min(setup_deadline, deadline):
@@ -253,6 +260,9 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
         checkpoint, metadata = download_policy(source_uri, Path(workspace) / "policy",
                                                 download_uri=output_uri + "/inputs")
         verification = dict(metadata, status="VERIFIED", verified_unix=time.time())
+        if variant == "range_dcfr":
+            dcfr.download_inputs(study, output_uri, checkpoint.parent)
+            verification["range_dcfr_inputs"] = dcfr.pins(study)
         write_json(output / "source_verification.json", verification)
         status["source_verification"] = verification
         if expired():
@@ -318,7 +328,7 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", choices=config.VARIANTS, required=True)
+    parser.add_argument("--variant", choices=(*config.VARIANTS, "range_dcfr"), required=True)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--source-uri", required=True)
     parser.add_argument("--output-uri", required=True)

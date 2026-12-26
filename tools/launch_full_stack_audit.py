@@ -77,7 +77,15 @@ def verify_source_archive(path):
         for name in ("cloud.py", "replay.py", "values.py", "history.py", "report.py", "inputs.json"):
             file = "full_stack_" + name
             expected[file] = base.digest(REPO/"hunl_escher"/file)
-        expected["range_dcfr_followup.py"] = base.digest(REPO/"hunl_escher/range_dcfr_followup.py")
+        # The two previously prepared audits predate the C4 Slumbot profile.
+        # Keep their original predictor pin only for those exact archives.
+        if base.digest(path) in {
+            "a11dbe39ea9658f1d858fb3f96a138720e49ae33ace5d0c6c0ace7c089053b2e",
+            "f559de22abf5f6fc56c42654ed387f4d8318a38fa95920abf179e7af76ade7e8",
+        }:
+            expected["range_dcfr_followup.py"] = "e28fe61aa7856370a9d6282aead92ee54e09dd13801dd6403b880aee6b05a895"
+        else:
+            expected["range_dcfr_followup.py"] = base.digest(REPO/"hunl_escher/range_dcfr_followup.py")
         if any(manifest.get("hunl_escher/"+k) != v for k, v in expected.items()):
             raise ValueError("Invalid audit source or predictor backend")
 

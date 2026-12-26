@@ -78,6 +78,31 @@ def test_provider_failure_reaches_cloud_status(runtime, monkeypatch):
     assert status["benchmark"]["unresolved_hands"] == unresolved
 
 
+@pytest.mark.parametrize("study", ["slumbot", "slumbot-c4"])
+def test_range_dcfr_worker_stages_model_before_private_play(runtime, monkeypatch, study):
+    from hunl_escher import range_dcfr_followup as cfg
+    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", study)
+    uri = cfg.ROOT + cfg.RUNS[study]
+    other = "slumbot" if study == "slumbot-c4" else "slumbot-c4"
+    with pytest.raises(ValueError, match="dedicated"):
+        cloud.run_worker(runtime.workspace, "gs://test/source", cfg.ROOT + cfg.RUNS[other], variant="range_dcfr")
+    calls = []
+    monkeypatch.setattr(cfg, "download_inputs", lambda study, destination, path:
+                        calls.append((study, destination, path)))
+    def benchmark(experiment, output, **kwargs):
+        assert calls == [(study, uri, experiment)]
+        assert kwargs["workers"] == 4 and kwargs["variant"] == "range_dcfr"
+        return dict(status="COMPLETE", completed_confirmation_hands=4000, workers_stopped=True)
+    install_benchmark(monkeypatch, benchmark)
+    status = cloud.run_worker(runtime.workspace, "gs://test/source", uri, variant="range_dcfr")
+    assert status["machine"] == cfg.SLUMBOT_PROFILES[study]["machine"]
+    assert status["memory_mib"] == cfg.SLUMBOT_PROFILES[study]["memory_mib"]
+    assert status["design"]["worker_seeds"][0] == cloud.config.action_seed("range_dcfr")
+    assert status["benchmark"]["completed_confirmation_hands"] == 4000
+    assert "cumulative_analysis" not in status
+    assert "model.npz" in status["source_verification"]["range_dcfr_inputs"]
+
+
 def test_delayed_setup_reduces_allowance_and_keeps_publication_reserve(runtime, monkeypatch):
     monkeypatch.setenv("SWEEP_SLUMBOT_TASK_STARTED_UNIX", str(runtime.clock[0] - 2.9 * 3600))
     observed = []

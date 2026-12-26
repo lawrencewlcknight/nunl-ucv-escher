@@ -241,13 +241,15 @@ def test_four_spawned_workers_pool_hands_and_exact_timing_without_credentials(po
         run_benchmark(policy, output, smoke=True, transport=server, _worker_target=cheap_worker)
 
 
+@pytest.mark.parametrize('variant', ['combined', 'range_dcfr'])
 @pytest.mark.parametrize('failed_path', ['/new_hand', '/act'])
-def test_unknown_mutation_retires_only_affected_session_without_replay(policy, tmp_path, failed_path):
+def test_unknown_mutation_retires_only_affected_session_without_replay(policy, tmp_path, failed_path, variant):
     from hunl_escher import sweep_slumbot as parallel
     output = tmp_path / 'partial'
     server = Sessions(failed_path=failed_path)
     report = run_benchmark(policy, output, smoke=True, transport=server,
-                                    _worker_target=cheap_worker)
+                           variant=variant, _worker_target=cheap_worker)
+    assert report['variant'] == variant and report['budget_unit'] == 'settled_hands'
     assert report['status'] == 'COMPLETE_WITH_DISCARDS'
     assert server.failed and len(server.servers) == 5
     worker = report['provider_failure']['worker_id']
@@ -279,7 +281,8 @@ def test_unknown_mutation_retires_only_affected_session_without_replay(policy, t
     assert 'simulated lost response' not in (output / 'report.json').read_text()
 
 
-def test_replacements_cover_multiple_discards_including_last_reservation(policy, tmp_path):
+@pytest.mark.parametrize('variant', ['combined', 'range_dcfr'])
+def test_replacements_cover_multiple_discards_including_last_reservation(policy, tmp_path, variant):
     class IntermittentSessions(Sessions):
         def request(self, method, path, body=None):
             response = super().request(method, path, body)
@@ -290,7 +293,8 @@ def test_replacements_cover_multiple_discards_including_last_reservation(policy,
 
     wire = IntermittentSessions()
     report = run_benchmark(policy, tmp_path / 'last', smoke=True, transport=wire,
-                           _worker_target=cheap_worker)
+                           variant=variant, _worker_target=cheap_worker)
+    assert report['variant'] == variant and report['budget_unit'] == 'settled_hands'
     assert report['status'] == 'COMPLETE_WITH_DISCARDS'
     assert [h['ordinal'] for h in report['discarded_hands']] == [0, 1, 9]
     assert report['unresolved_hand_attempts'] == 3
@@ -846,7 +850,7 @@ def test_failed_resource_preflight_is_published_before_rejection(policy, tmp_pat
     assert json.loads((output / 'resource_preflight.json').read_text()) == evidence
 
 
-@pytest.mark.parametrize('variant', ['combined', 'river_sweep'])
+@pytest.mark.parametrize('variant', ['combined', 'river_sweep', 'range_dcfr'])
 def test_each_explicit_variant_owns_four_private_sessions(policy, tmp_path, variant):
     from hunl_escher.sweep_slumbot_config import search_configuration
     wire = Sessions()
@@ -860,7 +864,7 @@ def test_each_explicit_variant_owns_four_private_sessions(policy, tmp_path, vari
     assert len(wire.servers) == 4 and wire.maximum_active == 1
     assert report['memory_use']['sampling_thread_stopped']
     assert report['workers_stopped']
-    assert report['throughput_optimizations'] == (variant == 'combined')
+    assert report['throughput_optimizations'] == (variant != 'river_sweep')
     assert not report['river_card_parallelism']
 
 

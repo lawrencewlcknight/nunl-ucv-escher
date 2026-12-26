@@ -43,12 +43,17 @@ def _initialize(checkpoint, variant):
     return game, LoadedHUNLPolicy(game, checkpoint)
 
 
-def _decision_record(game, blueprint, configuration, spec, *, worker_id, phase, variant):
+def _decision_record(game, blueprint, configuration, spec, *, worker_id, phase, variant, predictor=None):
     from .combined_search import CombinedSearchConfig, CombinedSearchPolicy
     from .river_sweep_search import RiverSweepSearchConfig, RiverSweepSearchPolicy
     validate_variant(variant)
     policy_class = CombinedSearchPolicy if variant == 'combined' else RiverSweepSearchPolicy
     config_class = CombinedSearchConfig if variant == 'combined' else RiverSweepSearchConfig
+    extra = {}
+    if variant == 'range_dcfr':
+        from .range_dcfr_search import RangeDCFRPolicy
+        policy_class, config_class = RangeDCFRPolicy, CombinedSearchConfig
+        extra['predictor'] = predictor
     from .modicum import HAND_INDEX
 
     class RecordedPolicy(policy_class):
@@ -66,7 +71,7 @@ def _decision_record(game, blueprint, configuration, spec, *, worker_id, phase, 
 
     state = fixed_position(game, spec)
     view = state.decision_view()
-    policy = RecordedPolicy(game, blueprint, config_class(**configuration))
+    policy = RecordedPolicy(game, blueprint, config_class(**configuration), **extra)
     # Use a separate uncached inference query as the observed blueprint row.
     prior = dict(blueprint.action_probabilities_from_view(view))
     started, cpu_started = time.monotonic(), time.process_time()
@@ -125,13 +130,17 @@ def _position_worker(checkpoint, configurations, specs, cpus, worker_id, phase,
         validate_variant(variant)
         apply_cpu_set(cpus)
         game, blueprint = _initialize(checkpoint, variant)
+        predictor = None
+        if variant == 'range_dcfr':
+            from .range_dcfr_followup import load_predictor
+            predictor = load_predictor(Path(checkpoint).with_name('model.npz'))
         barrier.wait(timeout=max(.01, min(120., deadline - time.monotonic())))
         for spec in specs:
             if time.monotonic() + 75 >= deadline:
                 raise TimeoutError('Insufficient preflight budget for a guarded decision')
             messages.put((worker_id, 'active', dict(position=spec['name'], hard_deadline=time.monotonic() + 75.)))
             record = _decision_record(game, blueprint, configurations[variant], spec,
-                worker_id=worker_id, phase=phase, variant=variant)
+                worker_id=worker_id, phase=phase, variant=variant, predictor=predictor)
             record['cpu_affinity'] = list(cpus)
             messages.put((worker_id, 'record', record))
             barrier.wait(timeout=max(.01, min(120., deadline - time.monotonic())))
@@ -188,13 +197,15 @@ def assess_measurement(measurement, cpu_sets, *, variant):
             peak = solver.get('native_peak_active_workers')
             if type(peak) is not int or not 0 <= peak <= SOLVER_THREADS or solver.get('threads_per_decision') != SOLVER_THREADS:
                 failures.append(name + ': native CPU allocation exceeds or differs from configuration')
-            expected_backend = ('cpp17_combined_resident_full48' if variant == 'combined' else
+            expected_backend = ('cpp17_combined_resident_full48' if variant in ('combined', 'range_dcfr') else
                 'cpp17_coordinated_full48river' if spec['street'] == 2 else 'cpp17_parallel_full_range')
             if solver.get('compiled_backend') != expected_backend:
                 failures.append(name + ': wrong historical native backend')
         elif applied or rounds:
             failures.append(name + ': missing native solver diagnostics')
         if spec['street'] == 2 and solver:
+            if variant == 'range_dcfr' and solver.get('solver') != 'full48_dcfr_1.5_0_2':
+                failures.append(name + ': expected the discounted turn solver')
             sweeps, counts = solver.get('completed_full_sweeps',0), solver.get('turn_board_counts',{})
             cards = {str(c) for c in range(52) if c not in spec['board'][:4]}
             if (type(sweeps) is not int or sweeps < 0 or sweeps != rounds
@@ -204,6 +215,11 @@ def assess_measurement(measurement, cpu_sets, *, variant):
                     or solver.get('completed_card_evaluations') != 48*sweeps
                     or solver.get('completed_seat_evaluations') != 96*sweeps):
                 failures.append(name + ': incomplete or unsupported full-river sweep accounting')
+    if variant == 'range_dcfr':
+        for worker in range(WORKERS):
+            if not any(r.get('worker_id') == worker and r.get('street') == 2
+                       and r.get('search_applied') for r in records):
+                failures.append(f'Worker {worker} did not apply discounted turn search')
     for name, reference in REFERENCE_POSITION_RATES.items():
         rows = [r for r in records if r.get('position') == name]
         rates = [r.get('diagnostics',{}).get('late_completed_iterations',0)/max(r.get('wall_seconds',0),1e-9) for r in rows]
@@ -236,7 +252,7 @@ def run_preflight(checkpoint, output, *, variant, max_seconds=PREFLIGHT_MAX_SECO
         throughput_gate_enabled=False, reference_rate_comparison='diagnostic_only',
         interpretation='Four simultaneous decisions use the original policy and per-decision settings. Legal policy, immutable commitments, native identity, complete-update accounting, timing and CPU allocation are required. Throughput and correctly committed P368 fallback coverage are diagnostic and cannot alter the live policy or sample.')
     try:
-        report['source_verification'] = verify_tested_sources()
+        report['source_verification'] = verify_tested_sources(variant)
         cpu_sets = allocate_cpu_sets(WORKERS,SOLVER_THREADS)
         report['cpu_sets'] = cpu_sets
         configuration = search_configuration(variant)

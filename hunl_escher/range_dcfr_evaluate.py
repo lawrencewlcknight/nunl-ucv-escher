@@ -194,16 +194,16 @@ def match(game, blueprint, predictor, index, deadline, config=CONFIG):
     return row
 
 
-def summarize(rows):
+def summarize(rows, *, first_id=0, target=PAIRS):
     completed = [r for r in rows if r["complete"]]
     ids = {r["group_id"] for r in completed}
-    if len(ids) != len(completed) or not ids.issubset(range(PAIRS)):
+    if len(ids) != len(completed) or not ids.issubset(range(first_id, first_id + target)):
         raise ValueError("Invalid or repeated paired deal")
     for row in completed:
         if sorted(row["range_dcfr_seats"]) != [0, 1] or len(row["legs_bb"]) != 2:
             raise ValueError("Paired result requires both seats")
     gains = [sum(row["legs_bb"])/2 for row in completed]
-    result = estimate(gains, complete=len(gains)==PAIRS) if len(gains) >= 2 else None
+    result = estimate(gains, complete=len(gains)==target) if len(gains) >= 2 else None
     if result:
         result['confirmatory'] = False
     audits = [item for r in completed for item in r["range_audit"]]
@@ -228,8 +228,8 @@ def summarize(rows):
                         median_sweeps=float(np.median(sweeps)), mean_deployed_weight=sum(
                             r["diagnostics"][arm].get("river_sweep_turn_deployed_mixture_sum", 0)
                             for r in completed) / len(times))
-    return dict(target_pairs=PAIRS, completed_pairs=len(gains), completed_hands=2*len(gains),
-                missing_pairs=PAIRS-len(gains), incomplete_pairs=len(rows)-len(gains),
+    return dict(target_pairs=target, completed_pairs=len(gains), completed_hands=2*len(gains),
+                missing_pairs=target-len(gains), incomplete_pairs=len(rows)-len(gains),
                 candidate_total_bb=2*sum(gains), result=result, engineering=engineering,
                 range_updates=len(audits), range_audit=ranges,
                 excluded_unpaired_hands=sum(len(r["legs_bb"]) for r in rows if not r["complete"]))

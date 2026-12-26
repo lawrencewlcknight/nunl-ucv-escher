@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from .advanced_slumbot import AdvancedSearchAgent, DecisionTimings
 from .sweep_slumbot_config import (DECISION_LIMIT_SECONDS, DECISION_SOFT_LIMIT_SECONDS,
@@ -12,17 +13,23 @@ from .play import Agent
 
 def backend_module(variant):
     validate_variant(variant)
-    if variant == 'combined':
+    if variant in ('combined', 'range_dcfr'):
         from . import combined_range_search
         return combined_range_search
     from . import river_sweep_range_search
     return river_sweep_range_search
 
 
-def make_search_policy(variant, game, blueprint, configuration=None):
-    """Only policy/backend class differs; the original settings stay identical."""
+def make_search_policy(variant, game, blueprint, configuration=None, *, checkpoint=None):
+    """Load the selected policy and its verified configuration."""
     validate_variant(variant)
     config = search_configuration(variant) if configuration is None else dict(configuration)
+    if variant == 'range_dcfr':
+        from .combined_search import CombinedSearchConfig
+        from .range_dcfr_followup import load_predictor
+        from .range_dcfr_search import RangeDCFRPolicy
+        predictor = load_predictor(Path(checkpoint).with_name('model.npz'))
+        return RangeDCFRPolicy(game, blueprint, CombinedSearchConfig(**config), predictor)
     if variant == 'combined':
         from .combined_search import CombinedSearchConfig, CombinedSearchPolicy
         return CombinedSearchPolicy(game, blueprint, CombinedSearchConfig(**config))
@@ -39,10 +46,11 @@ class SweepSearchAgent(AdvancedSearchAgent):
             raise ValueError('Sweep Slumbot requires the frozen P368 checkpoint')
         if search_seconds != DECISION_SOFT_LIMIT_SECONDS or decision_limit_seconds != DECISION_LIMIT_SECONDS:
             raise ValueError('Sweep Slumbot requires 60s search and 75s guard')
-        verify_tested_sources()
+        verify_tested_sources(variant)
         Agent.__init__(self, kind, checkpoint=checkpoint,
                        seed=action_seed(variant) if seed is None else seed)
-        self.policy = make_search_policy(variant, load_hunl_game(self.action_menu), self.policy)
+        self.policy = make_search_policy(variant, load_hunl_game(self.action_menu), self.policy,
+                                         checkpoint=checkpoint)
         self.variant = variant
         self.search_seconds, self.decision_limit_seconds = search_seconds, decision_limit_seconds
         self.deadline, self.on_decision = deadline, None
@@ -60,6 +68,10 @@ class SweepSearchAgent(AdvancedSearchAgent):
                 native = getattr(self.policy, 'last_solve_diagnostics', {})
                 applied = after.get(f'street_{view.street}_searched', 0) > before.get(f'street_{view.street}_searched', 0)
                 mixture = (after.get('late_mixture_sum', 0.) - before.get('late_mixture_sum', 0.)) if applied else 0.
+                if self.variant == 'range_dcfr':
+                    record = dict(record, turn_solver=native.get('solver') if view.street == 2 else None,
+                        range_updates={key: after.get(key, 0) - before.get(key, 0) for key in
+                            ('learned_updates', 'unsupported_updates', 'opponent_off_menu_likelihood_events')})
                 callback(dict(record, variant=self.variant, cpu_seconds=cpu,
                     effective_cores=cpu/elapsed if elapsed > 0 else None,
                     process_peak_rss_bytes=_process_peak_bytes(), search_applied=applied,

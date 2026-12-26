@@ -70,7 +70,7 @@ def _numerical_backend_verification(variant):
     """Child-only provenance and native numerical verification."""
     from .sweep_slumbot_policy import backend_module
     backend = backend_module(variant)
-    sources = verify_tested_sources()
+    sources = verify_tested_sources(variant)
     compiled = backend.warmup_compiled()
     numeric = backend.verify_backend()
     if numeric.get("status") != "VERIFIED":
@@ -261,7 +261,7 @@ def _search_worker(connection, spec, identity, seed, deadline, cpu_set, variant)
     agent = None
     try:
         affinity = pin_worker_affinity(seed - action_seed(variant), cpu_set)
-        source_verification = verify_tested_sources()
+        source_verification = verify_tested_sources(variant)
         from .sweep_slumbot_policy import backend_module
         native_backend = backend_module(variant).warmup_compiled()
         import torch
@@ -368,8 +368,9 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
     spec, identity = verified_candidate(experiment, policy_hours=368, smoke=smoke)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
-    total = 8 if smoke else TOTAL_HANDS
-    design = dict(experiment_design(variant), **identity, policy="P368", provider="slumbot",
+    profile = experiment_design(variant)
+    total = 8 if smoke else profile["total_hand_cap"]
+    design = dict(profile, **identity, policy="P368", provider="slumbot",
         game_name="HUNL 200BB", smoke=smoke, max_seconds=max_seconds,
         time_budget_scope="main phase begins only after numerical/resource preflight and all workers are ready; setup and global hard deadlines independently enforced",
         setup_deadline_unix=setup_deadline_unix, hard_deadline_unix=hard_deadline_unix,
