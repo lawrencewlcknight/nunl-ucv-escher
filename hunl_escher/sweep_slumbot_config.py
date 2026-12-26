@@ -47,8 +47,9 @@ TASK_MAX_SECONDS = reference.TASK_MAX_SECONDS
 PUBLICATION_RESERVE_SECONDS = reference.PUBLICATION_RESERVE_SECONDS
 # The launcher and all spawned scoring processes use the same immutable profile.
 EXTENSION_PROFILE = os.environ.get("HUNL_COMBINED_EXTENSION", "")
-if EXTENSION_PROFILE not in ("", "16k", "resume-496"):
+if EXTENSION_PROFILE not in ("", "16k", "resume-496", "c4-return"):
     raise ValueError("Unknown HUNL_COMBINED_EXTENSION profile")
+C4_RETURN = EXTENSION_PROFILE == "c4-return"
 RESUME_16K = EXTENSION_PROFILE == "resume-496"
 EXTEND_16K = EXTENSION_PROFILE == "16k" or RESUME_16K
 FIRST_EXTENSION = RUN_NAMES["combined"]
@@ -66,6 +67,21 @@ PRIOR_SETTLED = sum(row["settled"] for row in INTERRUPTED.values())
 PRIOR_ATTEMPTS = sum(row["attempts"] for row in INTERRUPTED.values())
 HISTORY_SOURCES = {name: HISTORICAL_OUTPUT_URI + "/benchmark/" + name
                    for name in HISTORICAL_FILES}
+if C4_RETURN:
+    from . import c4_slumbot as c4
+    EXPERIMENT = "hunl_p368_combined_slumbot_c4_return_4000_v1"
+    VARIANTS = ("combined",)
+    RUN_NAMES = {"combined": c4.RUN}
+    ACTION_SEEDS = {"combined": c4.ACTION_SEED}
+    # Only scored-hand files are needed for the independent comparisons.
+    HISTORY_SOURCES, HISTORICAL_FILES, HISTORICAL_GENERATIONS, HISTORICAL_SIZES = {}, {}, {}, {}
+    for cohort in c4.COHORTS:
+        name = c4.filename(cohort)
+        pin = cohort["files"]["hand_results.jsonl"]
+        HISTORY_SOURCES[name] = c4.ROOT + cohort["run"] + "/benchmark/hand_results.jsonl"
+        HISTORICAL_FILES[name] = pin["sha256"]
+        HISTORICAL_GENERATIONS[name] = pin["generation"]
+        HISTORICAL_SIZES[name] = pin["size"]
 if EXTEND_16K:
     EXPERIMENT = "hunl_p368_combined_slumbot_8000_to_16000_v1"
     VARIANTS = ("combined",)
@@ -220,4 +236,16 @@ def _variant_design(variant):
             historical_worker_seeds=result["historical_worker_seeds"] + list(range(36822101, 36822105))
                                     + list(range(36824101, 36824105)),
             historical_pooling_scope="Preserve 7504 settled hands. Add 496 settled hands to reach 8000.")
+    if C4_RETURN:
+        result.update(reference_slumbot_run=FIRST_EXTENSION,
+            reference_slumbot_source_sha256=c4.SOURCE_SHA256,
+            reference_wrapper_sha256=c4.WRAPPERS,
+            historical_worker_seeds=list(c4.HISTORICAL_SEEDS),
+            hardware_change="Return to the c4-highcpu-48 layout used for hands 4001 to 8000.",
+            candidate_change="Frozen Combined agent with fresh action streams and isolated provider failure handling.",
+            compute_comparability_note="Compare worker-level results, sweep counts, mixture and fallback with the earlier runs.",
+            historical_pooling_scope="Report new 4000 separately, compare with 8000 N4D hands and the prior 4000 highcpu hands. Descriptive 20000 total.",
+            pacing_scope="Run separately from every other Slumbot job in the project.",
+            primary_comparison="Fresh C4 minus the 8000 N4D hands, independent deals, descriptive 95% Welch interval")
+        c4.validate_design(result)
     return result

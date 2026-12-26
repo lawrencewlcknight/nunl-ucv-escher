@@ -37,6 +37,7 @@ AUDIT_FILES = ("benchmark/hands.jsonl",)
 DOWNLOAD_FILES = ANALYTICS_FILES
 PROTECTED_OUTPUT_URIS = (
     config.HISTORICAL_OUTPUT_URI,
+    *((config.c4.ROOT + c["run"] for c in config.c4.COHORTS[1:]) if config.C4_RETURN else ()),
     *((config.FIRST_EXTENSION_URI,) if config.EXTEND_16K else ()),
     *((config.INTERRUPTED_URI, config.INTERRUPTED_URI + "-r2") if config.RESUME_16K else ()),
     "gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-combined-slumbot-20261218",
@@ -77,13 +78,15 @@ def download_history(root, output_uri):
         verified[name] = dict(sha256=actual, size=size, staged_uri=staged_uri,
             source_uri=config.HISTORY_SOURCES[name],
             source_generation=config.HISTORICAL_GENERATIONS[name])
-    return root, dict(status="VERIFIED", reference_run=config.REFERENCE_RUN,
+    return root, dict(status="VERIFIED", reference_run=config.FIRST_EXTENSION if config.C4_RETURN else config.REFERENCE_RUN,
         files=verified, verified_unix=time.time(),
         scope="Historical analytical inputs only; immutable source bytes preserved")
 
 
 def validate_destination(source_uri, output_uri):
     source_uri, output_uri = source_uri.rstrip("/"), output_uri.rstrip("/")
+    if config.C4_RETURN and output_uri != config.c4.ROOT + config.c4.RUN:
+        raise ValueError("C4 return requires its dedicated output prefix")
     for protected in (source_uri, *PROTECTED_OUTPUT_URIS):
         if (output_uri == protected or output_uri.startswith(protected + "/")
                 or protected.startswith(output_uri + "/")):
@@ -275,15 +278,19 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
             write_json(output / "benchmark/report.json", report)
         if variant == "combined" and report.get("workers_stopped") is True:
             try:
-                from .sweep_slumbot_analysis import write_cumulative_report
-                cumulative = write_cumulative_report(output / "benchmark",
-                    historical / "report.json", historical / "hand_results.jsonl")
+                if config.C4_RETURN:
+                    cumulative = config.c4.compare(output / "benchmark", historical)
+                else:
+                    from .sweep_slumbot_analysis import write_cumulative_report
+                    cumulative = write_cumulative_report(output / "benchmark",
+                        historical / "report.json", historical / "hand_results.jsonl")
                 if (not isinstance(cumulative, dict)
                         or cumulative.get("status") not in ("COMPLETE", "INCOMPLETE_EXTENSION")):
                     raise ValueError("Cumulative analysis did not return a valid completion status")
                 status["cumulative_analysis"] = {
                     key: cumulative[key] for key in (
                         "status", "completed_hands", "historical_hands", "new_hands",
+                        "primary_comparison", "fresh_minus_n4d", "fresh_minus_prior_highcpu",
                         "total_hands", "planned_hands", "total_winnings_bb", "estimate",
                         "attempts", "unresolved_attempts", "discard_warning",
                         "cohorts", "incomplete_sample_warning", "resumed_extension")

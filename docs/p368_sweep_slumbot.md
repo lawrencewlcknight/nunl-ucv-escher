@@ -198,3 +198,60 @@ The fresh report covers only this continuation. The cumulative report
 combines the three extension runs under `resumed_extension` and records
 the eight earlier unresolved attempts separately. Reaching 8,000 settled
 extension hands brings the descriptive pooled sample to 16,000.
+
+## C4 highcpu replication after 16,000 settled hands
+
+The `c4-return` profile plays **4,000 fresh private Slumbot hands** with the
+P368 Combined policy from hands 4,001–8,000, preserving that run's
+`c4-highcpu-48`, 90,000 MiB Batch request, four disjoint 12-vCPU worker
+sets and 60-second decision budget. Every settled hand counts. There is no
+pilot, training, public account or change to the solver. Allow about 9–11
+hours for play, plus queueing, setup and publication. The earlier highcpu
+benchmark took 9.4 hours including qualification. The scoring and task caps
+remain 18 and 21 hours respectively.
+
+The reference is `hunl-p368-combined-slumbot-extension-20261221`. Its source
+archive SHA-256 was
+`14a2571f8f94f765c68bcefe272353c5568b9acdc726a371ba3d77a0a65f5b01`.
+The two archived files under
+`experiments/frozen/combined-slumbot-extension-20261221/` restore the
+exact agent adapter and preflight. The original 27 implementation hashes,
+P368 identity and search configuration remain pinned. The search seed is
+20261222. Action sampling uses new streams 36827101–36827104. The coordinator
+retains the later provider recovery fix. It never replays an ambiguous request.
+Discarded attempts stay visible and only new settled deals replace them.
+
+The standalone score in `benchmark/report.json` is for the fresh sample.
+The main contrast in `benchmark/cumulative_report.json` is fresh C4 minus the
+8,000 N4D hands, with an independent-hand 95% Welch interval in bb/100.
+The second contrast uses only the earlier 4,000 C4 highcpu hands. The file
+also contains the pooled highcpu result, descriptive total across all
+20,000 hands, full-stack results and worker-level search diagnostics.
+The initial 4,000 on C4 standard enter only the overall historical total.
+The five historical score journals are verified using the manifest in
+`hunl_escher/full_stack_inputs.json`. The eight unsettled historical attempts
+are excluded from the score. No cumulative report is reused as an input.
+Compare `benchmark/resource_preflight.json` on the same four public test
+positions to assess changes in work and action probabilities.
+
+A rebound would support the hardware hypothesis. The matches took place on
+different dates, with independent deals, sessions and an unverified Slumbot
+version. Neither the observed score nor an interval isolates hardware as the
+cause. An incomplete fresh sample is explicitly labelled.
+
+From the repository root, prepare once. Skip preparation if the bundle is
+already present.
+
+```bash
+HUNL_COMBINED_EXTENSION=c4-return python3 -S tools/launch_sweep_slumbot.py --variant combined
+```
+
+Submit only after other Slumbot benchmarks have stopped. The launcher checks
+for active Slumbot jobs in the project and region before staging files. It
+also checks for duplicate names, an empty output prefix, the regional
+europe-west1 destination bucket and the pinned policy and history inputs.
+
+```bash
+HUNL_COMBINED_EXTENSION=c4-return python3 -S tools/launch_sweep_slumbot.py \
+  --submit-prepared outputs/cloud-hunl-p368-combined-slumbot-extension-c4-return-20261226
+```

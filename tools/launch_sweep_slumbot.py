@@ -23,7 +23,6 @@ OUTPUT_BUCKET = "gs://praxis-citron-391817-fhp-escher-results"
 OUTPUT_PREFIX = OUTPUT_BUCKET + "/hunl"
 SOURCE_OBJECTS = original.SOURCE_OBJECTS
 SOURCE_MANIFEST_NAME = "source_integrity.json"
-RUN_FAMILIES = ("hunl-p368-combined-slumbot-extension-", "hunl-p368-river-sweep-slumbot-")
 FROZEN_ARCHIVE_SHA256 = "58a6a4920d30761e5d8a252b5ca7defe22b2b988edfdf8a36e9e5168816b269f"
 FROZEN_OVERLAY = Path(__file__).resolve().parents[1] / "experiments/frozen/combined-slumbot-20261218-r2"
 FROZEN_FILES = ("combined_range_search.py", "combined_kernel.cpp", "combined_search_evaluate.py")
@@ -121,6 +120,15 @@ def fixed_contract(variant):
     if config.RESUME_16K:
         fields.update(runtime_estimate_hours=[1, 2],
                       runtime_estimate_caveat="5446 hands took 12.4 hours on this N4D layout. Queue, setup and publication are additional.")
+    if config.C4_RETURN:
+        fields.update(cumulative_target_hands=20000, runtime_estimate_hours=[9, 11],
+            runtime_estimate_caveat="The previous C4 highcpu match took about 9.3 hours of scoring. Queue, setup and publication are additional.",
+            hardware_reference=config.FIRST_EXTENSION, benchmark_wrapper_sha256=config.c4.WRAPPERS,
+            historical_solver_archive_sha256=config.c4.SOURCE_SHA256)
+        if (fields["expected_policy_sha256"] != config.c4.PIN["policy_sha256"]
+                or fields["setup_max_seconds"] != 10800 or fields["benchmark_max_seconds"] != 64800
+                or fields["task_max_seconds"] != 75600):
+            raise ValueError("C4 checkpoint or time limits differ from the reference")
     return fields
 
 
@@ -129,7 +137,7 @@ def validate_plan(plan):
     expected = fixed_contract(variant)
     # Earlier prepared bundles already contain the pinned evaluator in their source.
     # They predate the need to restore it from the archive during preparation.
-    if (not config.EXTEND_16K and plan.get("tested_source_verification", {}).get("source_overlays")
+    if (not config.EXTENSION_PROFILE and plan.get("tested_source_verification", {}).get("source_overlays")
             == list(FROZEN_FILES[:-1])):
         expected["tested_source_verification"]["source_overlays"] = list(FROZEN_FILES[:-1])
     if any(plan.get(key) != value for key, value in expected.items()):
@@ -139,8 +147,10 @@ def validate_plan(plan):
     if plan["uri"] != OUTPUT_PREFIX + "/" + plan["job_name"]:
         raise ValueError("Sweep Slumbot output must use the fixed regional Praxis experiment bucket")
     stem = "hunl-p368-combined-slumbot-extension-" if variant == "combined" else "hunl-p368-river-sweep-slumbot-"
-    if config.EXTEND_16K and plan["job_name"] != DEFAULT_RUN_NAMES["combined"]:
+    if config.EXTENSION_PROFILE and plan["job_name"] != DEFAULT_RUN_NAMES["combined"]:
         raise ValueError("The follow-up has a dedicated job and output prefix")
+    if not config.C4_RETURN and "-c4-return-" in plan["job_name"]:
+        raise ValueError("The C4 return requires HUNL_COMBINED_EXTENSION=c4-return")
     if not config.RESUME_16K and plan["job_name"] == config.INTERRUPTED_RUN + "-r3":
         raise ValueError("The continuation requires HUNL_COMBINED_EXTENSION=resume-496")
     if not plan["job_name"].startswith(stem):
@@ -153,7 +163,7 @@ def make_job(plan):
         "--workspace", "/workspace/sweep-slumbot", "--source-uri", plan["source_uri"],
         "--output-uri", plan["uri"], "--variant", plan["variant"], "--workers", str(config.WORKERS),
         "--threads", str(config.SOLVER_THREADS), "--task-max-seconds", str(cloud.TASK_MAX_SECONDS)]
-    if config.EXTEND_16K:
+    if config.EXTENSION_PROFILE:
         worker = ["env", "HUNL_COMBINED_EXTENSION=" + config.EXTENSION_PROFILE, *worker]
     runtime = bootstrap(worker, plan["uri"], plan["source_sha256"], parallel=False)
     runtime = runtime.replace("python3-venv procps", "python3-venv procps build-essential")
@@ -210,6 +220,8 @@ def source_archive(repository, output):
             frozen_name = name.removeprefix("hunl_escher/") if name.startswith("hunl_escher/") else None
             contents = ((FROZEN_OVERLAY / frozen_name).read_bytes()
                         if frozen_name in FROZEN_FILES else path.read_bytes())
+            if config.C4_RETURN and frozen_name in config.c4.WRAPPERS:
+                contents = (repository / "experiments/frozen/combined-slumbot-extension-20261221" / frozen_name).read_bytes()
             records[name] = hashlib.sha256(contents).hexdigest()
             info = archive.gettarinfo(str(path), arcname=name)
             info.size = len(contents)
@@ -242,6 +254,12 @@ def verify_source_archive(path):
             raise ValueError("Source archive must contain unique safe regular files")
         if not required.issubset(names):
             raise ValueError("Source archive is missing sweep Slumbot experiment modules")
+        if config.C4_RETURN:
+            for name, expected in config.c4.PINNED_FILES.items():
+                if name not in names or hashlib.sha256(archive.extractfile(name).read()).hexdigest() != expected:
+                    raise ValueError("C4 reference file differs: " + name)
+            if "hunl_escher/c4_slumbot.py" not in names:
+                raise ValueError("Missing C4 comparison module")
         for name, expected in config.TESTED_SOURCE_HASHES.items():
             packed = archive.extractfile("hunl_escher/" + name)
             if packed is None or hashlib.sha256(packed.read()).hexdigest() != expected:
@@ -278,6 +296,9 @@ def build_bundle(output=None, *, variant, run_name=None):
     if config.RESUME_16K:
         plan["interpretation"] = ("Add 496 settled hands to the 7504 already scored. "
                                   "Report 16000 settled hands across five cohorts.")
+    if config.C4_RETURN:
+        plan.update(interpretation="4000 fresh private hands on the original C4 highcpu layout. Compare separately with N4D and the earlier C4 highcpu match. Hardware effects remain confounded with time and deals.",
+                    runtime_rationale="Allow 9–11 hours for play plus setup, queue and publication. Original 21-hour task cap applies.")
     validate_plan(plan)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -341,9 +362,9 @@ def submit_prepared(directory):
         raise ValueError("Batch job already exists; do not submit a duplicate sweep Slumbot run")
     for row in jobs:
         name = row["name"].rsplit("/", 1)[-1]
-        if (name.startswith(RUN_FAMILIES)
+        if ("slumbot" in name.lower()
                 and row.get("status", {}).get("state") not in {"SUCCEEDED", "FAILED", "DELETED"}):
-            raise ValueError("Another sweep Slumbot experiment is active: " + name
+            raise ValueError("Another Slumbot experiment is active: " + name
                 + ". Run these jobs sequentially to preserve aggregate API pacing")
     verify_bucket_location(plan)
     verify_empty_prefix(plan)
