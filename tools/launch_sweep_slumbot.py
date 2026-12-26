@@ -91,7 +91,7 @@ def fixed_contract(variant):
         tested_source_verification=frozen_source_verification(),
         policy_class=design["policy_class"], solver_class=design["solver_class"],
         total_hands=config.TOTAL_HANDS, pilot_hands=0,
-        hand_assignment="atomic global queue; no fixed per-worker quotas or replacements",
+        hand_assignment="global settled-hand target with fresh deals after discards",
         benchmark_max_seconds=config.BENCHMARK_SECONDS, task_max_seconds=cloud.TASK_MAX_SECONDS,
         setup_max_seconds=cloud.SETUP_MAX_SECONDS,
         publication_reserve_seconds=cloud.PUBLICATION_RESERVE_SECONDS,
@@ -119,7 +119,7 @@ def fixed_contract(variant):
         fields.update(runtime_estimate_hours=[18, 24],
                       runtime_estimate_caveat="Extrapolated from the previous 4000-hand C4 run. N4D throughput may differ. Queue and setup are additional.")
     if config.RESUME_16K:
-        fields.update(runtime_estimate_hours=[5, 7],
+        fields.update(runtime_estimate_hours=[1, 2],
                       runtime_estimate_caveat="5446 hands took 12.4 hours on this N4D layout. Queue, setup and publication are additional.")
     return fields
 
@@ -141,8 +141,8 @@ def validate_plan(plan):
     stem = "hunl-p368-combined-slumbot-extension-" if variant == "combined" else "hunl-p368-river-sweep-slumbot-"
     if config.EXTEND_16K and plan["job_name"] != DEFAULT_RUN_NAMES["combined"]:
         raise ValueError("The follow-up has a dedicated job and output prefix")
-    if not config.RESUME_16K and plan["job_name"] == config.INTERRUPTED_RUN + "-r2":
-        raise ValueError("The continuation requires HUNL_COMBINED_EXTENSION=resume-2550")
+    if not config.RESUME_16K and plan["job_name"] == config.INTERRUPTED_RUN + "-r3":
+        raise ValueError("The continuation requires HUNL_COMBINED_EXTENSION=resume-496")
     if not plan["job_name"].startswith(stem):
         raise ValueError("Job name must identify the selected sweep Slumbot variant")
 
@@ -276,8 +276,8 @@ def build_bundle(output=None, *, variant, run_name=None):
         plan.update(interpretation="8000 fresh combined P368 hands against Slumbot. Report 16000 hands descriptively across three cohorts.",
                     runtime_rationale=f"Four 12-vCPU workers share {config.MEMORY_MIB} MiB on one {config.MACHINE_TYPE}. Allow 3h setup, {config.BENCHMARK_SECONDS // 3600}h play and 15 min publication.")
     if config.RESUME_16K:
-        plan["interpretation"] = ("Use the remaining 2550 attempts in new private sessions. Preserve the four "
-                                  "unresolved hands and report up to 15996 settled hands across four cohorts.")
+        plan["interpretation"] = ("Add 496 settled hands to the 7504 already scored. "
+                                  "Report 16000 settled hands across five cohorts.")
     validate_plan(plan)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -328,8 +328,8 @@ def verify_remote_history(plan):
                                 check=True, capture_output=True, timeout=120)
         if len(result.stdout) != pin["size"] or hashlib.sha256(result.stdout).hexdigest() != pin["sha256"]:
             raise ValueError("Pinned historical result identity changed; no objects staged or job submitted")
-        if config.RESUME_16K and name == "partial_report.json":
-            config.validate_interrupted_report(json.loads(result.stdout))
+        if config.RESUME_16K and name.removesuffix("report.json") in config.INTERRUPTED:
+            config.validate_interrupted_report(json.loads(result.stdout), name.removesuffix("report.json"))
 
 
 def submit_prepared(directory):

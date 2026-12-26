@@ -54,13 +54,24 @@ that task cap. Slow setup or publication preparation can therefore reduce the
 available scoring time. The report distinguishes complete and partial samples.
 There are no automatic task or game-request retries.
 
-If a Slumbot POST has an uncertain outcome, the coordinator stops all four
-sessions. Check `provider_failure` in `benchmark/report.json` or
-`benchmark.provider_failure` in `cloud_status.json` for the operation, worker,
-ordinal, elapsed time to detection, failure category and any HTTP status.
-Use `unresolved_hands` to distinguish the affected request from other pending
-hands. Only settled hands count towards winnings. Count every reservation
-against the attempt cap, including unresolved hands. Never replay a lost POST.
+If Slumbot may have received a request but its response is lost, the
+coordinator discards that hand and retires its anonymous session. The other
+workers finish their hands. The affected worker starts a fresh session at
+its next reservation. It never resends the uncertain request. Only settled hands
+count towards the target. A discard frees one place for a fresh deal.
+For example, three discards require 8,003 attempts to score 8,000 hands.
+The deadline still applies. A rate limit, certificate verification failure, explicit API
+rejection or three provider failures without a settled hand stops the run.
+
+A job that reaches its settled target after discards exits successfully
+with `COMPLETE_WITH_DISCARDS`. Missing outcomes can still bias the estimate.
+Check
+`discarded_hands` and `completed_confirmation_hands` in `benchmark/report.json`
+or the `benchmark` section of `cloud_status.json`. Each discard records the
+operation, worker, ordinal and failure category. Use the global ordinal to
+identify an attempt. Local hand numbers restart with each new session, so
+the journal also records `session_index` within each worker. Previously
+prepared bundles retain the behaviour of their archived code.
 
 All four workers share one serialized HTTP gateway with a minimum 0.5-second
 request interval. **Run these two jobs sequentially.** The gateway limit applies
@@ -163,26 +174,27 @@ HUNL_COMBINED_EXTENSION=16k python3 -S tools/launch_sweep_slumbot.py --submit-pr
 
 ## Continue the interrupted 8,000-hand extension
 
-The original job reserved 5,450 hands and settled 5,446. The continuation
-uses the remaining 2,550 reservations in fresh anonymous sessions on the
-same N4D layout. It retains the frozen solver and 60-second decision budget.
-Expected play time is about six hours, with a 12-hour play cap, three hours
-for setup and 15 minutes for publication. The launcher checks all three
-earlier cohorts against their pinned Cloud Storage generations and hashes.
+The original job settled 5,446 of 5,450 attempts. Its first continuation
+settled 2,058 of 2,062. The next continuation needs 496 settled hands to
+reach 8,000. It uses the same N4D layout, frozen solver and 60-second
+decision budget, with fresh action seeds. Allow roughly one to two hours
+for play. The 12-hour play cap, three-hour setup cap and 15-minute
+publication reserve still apply. The launcher verifies the reports and
+hand journals of all four earlier runs before submission.
 
-Prepare the new bundle once from the repository root.
+Prepare the continuation once from the repository root.
 
 ```bash
-HUNL_COMBINED_EXTENSION=resume-2550 python3 -S tools/launch_sweep_slumbot.py --variant combined
+HUNL_COMBINED_EXTENSION=resume-496 python3 -S tools/launch_sweep_slumbot.py --variant combined
 ```
 
 Submit the prepared continuation once.
 
 ```bash
-HUNL_COMBINED_EXTENSION=resume-2550 python3 -S tools/launch_sweep_slumbot.py --submit-prepared outputs/cloud-hunl-p368-combined-slumbot-extension-8k-20261222-r2
+HUNL_COMBINED_EXTENSION=resume-496 python3 -S tools/launch_sweep_slumbot.py --submit-prepared outputs/cloud-hunl-p368-combined-slumbot-extension-8k-20261222-r3
 ```
 
-The new report scores only the continuation. The cumulative report records
-the interrupted extension and its continuation together under `resumed_extension`.
-Even if the job succeeds, the four unresolved hands leave the extension
-at 7,996 settled hands and the pooled sample at 15,996 of 16,000.
+The fresh report covers only this continuation. The cumulative report
+combines the three extension runs under `resumed_extension` and records
+the eight earlier unresolved attempts separately. Reaching 8,000 settled
+extension hands brings the descriptive pooled sample to 16,000.

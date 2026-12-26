@@ -325,3 +325,17 @@ def test_source_integrity_failure_precedes_model_or_history_reads(runtime, monke
     with pytest.raises(ValueError, match="source changed"):
         cloud.run_worker(runtime.workspace, "gs://test/source", "gs://test/output", variant="combined")
     assert runtime.calls == [("variant", "combined")]
+
+
+def test_settled_target_with_discards_exits_successfully(runtime, monkeypatch):
+    install_benchmark(monkeypatch, lambda *a, **kw: dict(
+        status="COMPLETE_WITH_DISCARDS", workers_stopped=True,
+        completed_confirmation_hands=4000, fresh_hand_attempts=4001,
+        discarded_hand_count=1, discarded_hands=[dict(ordinal=7)]))
+    status = cloud.run_worker(runtime.workspace, "gs://test/source", "gs://test/output", variant="river_sweep")
+    assert status["status"] == "COMPLETE_WITH_DISCARDS"
+    assert status["benchmark"]["discarded_hand_count"] == 1
+    assert status["benchmark"]["discarded_hands"] == [dict(ordinal=7)]
+    monkeypatch.setattr(cloud, "run_worker", lambda **kw: status)
+    cloud.main(["--variant", "river_sweep", "--workspace", str(runtime.workspace),
+                "--source-uri", "gs://test/source", "--output-uri", "gs://test/output"])

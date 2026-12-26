@@ -291,7 +291,7 @@ def test_cli_requires_explicit_variant_or_submit_only(launcher, argv):
         launcher.main(argv)
 
 
-@pytest.mark.parametrize("profile,hands,files", [("16k", 8000, 4), ("resume-2550", 2550, 6)])
+@pytest.mark.parametrize("profile,hands,files", [("16k", 8000, 4), ("resume-496", 496, 8)])
 def test_combined_followup_bundle(tmp_path, monkeypatch, profile, hands, files):
     root = Path(__file__).resolve().parents[1]
     monkeypatch.setenv("HUNL_COMBINED_EXTENSION", profile)
@@ -315,13 +315,13 @@ def test_combined_followup_bundle(tmp_path, monkeypatch, profile, hands, files):
     assert design["throughput_optimizations"] and design["policy_class"] == "CombinedSearchPolicy"
     script = (tmp_path / "followup" / "run.sh").read_text()
     assert f"env HUNL_COMBINED_EXTENSION={profile} python -m hunl_escher.sweep_slumbot_cloud" in script
-    if profile == "resume-2550":
-        assert plan["job_name"] == design["interrupted_run"] + "-r2"
+    if profile == "resume-496":
+        assert plan["job_name"] == design["interrupted_runs"][0] + "-r3"
         assert plan["benchmark_max_seconds"] == 12 * 3600
-        assert design["prior_attempts"] + hands == design["extension_attempt_cap"] == 8000
-        assert design["prior_settled"] + hands == 7996
+        assert design["prior_attempts"] == 7512
+        assert design["prior_settled"] + hands == design["extension_settled_target"] == 8000
         assert plan["max_retry_count"] == plan["automatic_game_request_retries"] == 0
-        assert plan["uri"].removesuffix("-r2") in plan["protected_output_uris"]
+        assert plan["uri"].removesuffix("-r3") in plan["protected_output_uris"]
         assert plan["historical_objects"]["partial_report.json"]["uri"].startswith(
-            plan["uri"].removesuffix("-r2") + "/benchmark/")
+            plan["uri"].removesuffix("-r3") + "/benchmark/")
     subprocess.run(["bash", "-n", str(tmp_path / "followup" / "run.sh")], check=True)

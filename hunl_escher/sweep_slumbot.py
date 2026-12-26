@@ -1,8 +1,8 @@
 """Four variant-bound search processes with one private, serialized Slumbot wire.
 
 The coordinator owns all sessions, hand reservations, HTTP calls and journals.
-Search processes receive public DecisionViews only. A failed or timed-out hand
-is never replaced. The historical serial benchmark remains independently usable.
+Search processes receive public DecisionViews only. Isolated ambiguous POSTs
+retire one anonymous session. No reservation or action is replayed.
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -49,7 +49,8 @@ def _provider_error_details(exc):
         return details
     if isinstance(cause, URLError):
         cause = cause.reason
-    for kind, category in ((TimeoutError, "timeout"), (ssl.SSLError, "tls"),
+    for kind, category in ((TimeoutError, "timeout"), (ssl.SSLCertVerificationError, "certificate"),
+                           (ssl.SSLError, "tls"),
                            (ConnectionError, "connection"), (HTTPException, "http_protocol"),
                            (OSError, "network"), (ValueError, "invalid_response")):
         if isinstance(cause, kind):
@@ -326,6 +327,9 @@ class Slot:
     phase: str = "starting"
     completed: int = 0
     attempted: int = 0
+    session_index: int = 0
+    session_attempts: int = 0
+    discarded: int = 0
     state: object = None
     ordinal: int | None = None
     action: int | None = None
@@ -370,7 +374,7 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
         time_budget_scope="main phase begins only after numerical/resource preflight and all workers are ready; setup and global hard deadlines independently enforced",
         setup_deadline_unix=setup_deadline_unix, hard_deadline_unix=hard_deadline_unix,
         primary_metric="raw_bb", fixed_sample=True, alpha=.05,
-        interval_unit="independent fresh server hand; all four sessions pooled",
+        interval_unit="fresh server hand pooled across workers and sessions",
         implementation_sha256={name: sha256_file(Path(__file__).with_name(name)) for name in
             ("sweep_slumbot.py", "sweep_slumbot_config.py", "sweep_slumbot_policy.py",
              "sweep_slumbot_preflight.py", "sweep_slumbot_memory.py",
@@ -381,7 +385,7 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
              "advanced_slumbot.py", "advanced_search.py", "range_search.py",
              "slumbot_search_policy.py", "modicum.py", "api.py", "remote.py", "play.py")})
     design.update(confirmation_hands=total, total_hand_cap=total, hands_per_worker=None,
-        assignment="dynamic next free global ordinal; no per-worker quota; no replacement hands",
+        assignment="Reserve one slot per active hand and release it on discard. Every new attempt gets a unique ordinal.",
         diagnostic_gauge_scope="peak/bytes values are cumulative per-policy maxima; pooled gauges use max, never sum")
     write_json(output / "design.json", design)
     report = dict(design, status="STARTING", play_started=False, completed_pilot_hands=0,
@@ -394,6 +398,8 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
     journals = {name: Journal(output / (name + ".jsonl")) for name in
                 ("hands", "hand_results", "decision_times")}
     slots, decisions, completed_times, settled = [], [], [], {}
+    discarded = []
+    consecutive_failures = 0
     completed_diagnostics = Counter()
     executor = None
     in_flight = None
@@ -406,12 +412,16 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
     def save():
         values = [settled[key] for key in sorted(settled)]
         report.update(completed_confirmation_hands=len(values),
-            fresh_hand_attempts=sum(slot.attempted for slot in slots),
-            unresolved_hand_attempt=any(slot.attempted != slot.completed for slot in slots),
-            unresolved_hands=[dict(worker_id=slot.index, ordinal=slot.ordinal,
-                hand_id=slot.state.hand_id if slot.state else None) for slot in slots
-                if slot.attempted != slot.completed],
+            fresh_hand_attempts=next_ordinal, remaining_settled_hands=total - len(values),
+            discarded_hand_count=len(discarded), discarded_hands=list(discarded),
+            sessions_started=sum(slot.session_index + 1 for slot in slots if slot.attempted),
+            unresolved_hand_attempt=next_ordinal != len(values),
+            unresolved_hand_attempts=next_ordinal - len(values),
+            unresolved_hands=list(discarded) + [dict(worker_id=slot.index, ordinal=slot.ordinal,
+                session_index=slot.session_index, hand_id=slot.state.hand_id if slot.state else None)
+                for slot in slots if slot.attempted > slot.completed + slot.discarded],
             worker_progress=[dict(worker_id=slot.index, attempted=slot.attempted,
+                discarded=slot.discarded, session_index=slot.session_index,
                 completed=slot.completed, target=None, phase=slot.phase,
                 **slot.worker_metadata) for slot in slots],
             scores={"pilot": [], "main": values}, raw={"pilot": [], "main": values},
@@ -442,7 +452,9 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
             measurement_scope="measured decision process CPU only / main-phase wall; excludes setup, HTTP and coordinator CPU; censored work is missing",
             dynamic_global_queue=True, hand_reservations=next_ordinal,
             cpu_affinity_mode=CPU_AFFINITY_MODE)
-        complete = report["status"] == "COMPLETE" and len(values) == total
+        complete = report["status"] in ("COMPLETE", "COMPLETE_WITH_DISCARDS") and len(values) == total
+        report["discard_warning"] = ("Unresolved attempts were excluded. Missing outcomes may bias returns."
+                                     if discarded else None)
         report["estimate"] = estimate(values, complete=False) if len(values) >= 2 else None
         report["raw_estimate"] = report["estimate"]
         if report["estimate"] is not None:
@@ -459,7 +471,7 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
                 report["error_type"] = error_type
 
     def tags(slot):
-        return dict(worker_id=slot.index, ordinal=slot.ordinal,
+        return dict(worker_id=slot.index, ordinal=slot.ordinal, session_index=slot.session_index,
                     session_hand_id=slot.state.hand_id if slot.state else None)
 
     def record_decision(slot, record):
@@ -478,12 +490,13 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
             record_decision(slot, record)
 
     def observe(slot, state):
+        nonlocal consecutive_failures
         slot.state = state
         if not state.terminal:
             journals["hands"].write("observation", **tags(slot), **state.log_record())
             slot.phase = "need_decision"
             return
-        if state.hand_id != slot.attempted or slot.ordinal in settled:
+        if state.hand_id != slot.session_attempts or slot.ordinal in settled:
             raise ProtocolError("Duplicate or unexpected session hand identity")
         raw = float(state.winnings / 100)
         if not math.isfinite(raw):
@@ -492,6 +505,7 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
         # Capture known settlement before any subsequent journal write can fail.
         settled[slot.ordinal] = raw
         slot.completed += 1
+        consecutive_failures = 0
         completed_times.extend(slot.hand_times)
         merge_diagnostics(completed_diagnostics, delta)
         slot.phase = "need_hand"
@@ -505,17 +519,37 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
         save()
 
     def finish_http(future, slot, dispatched_at):
+        nonlocal consecutive_failures
         try:
             observe(slot, future.result())
         except APIError as exc:
-            fail("INCOMPLETE_PROVIDER_ERROR", type(exc).__name__)
             # State is cleared at reservation and remains absent until new_hand
             # returns. Never record the POST body or retry an uncertain mutation.
             report["provider_failure"] = dict(
                 **tags(slot), operation="new_hand" if slot.state is None else "act",
                 dispatch_to_detection_seconds=time.monotonic() - dispatched_at,
                 **_provider_error_details(exc))
-            journals["hands"].write("provider_failure", **report["provider_failure"])
+            failure = report["provider_failure"]
+            consecutive_failures += 1
+            # Never bypass a rate limit or a failed certificate check. During
+            # shutdown account for the pending POST without restarting play.
+            recover = (report["status"] == "MAIN" and failure["ambiguous"]
+                       and failure.get("http_status") != 429
+                       and failure["category"] != "certificate"
+                       and consecutive_failures < design["provider_failure_limit"])
+            failure["discarded"] = recover
+            journals["hands"].write("provider_failure", **failure)
+            if not recover:
+                fail("INCOMPLETE_PROVIDER_ERROR", type(exc).__name__)
+                return
+            discarded.append(dict(failure, hand_id=failure["session_hand_id"]))
+            slot.discarded += 1
+            # The server may have accepted the action. Retire the token and
+            # retain the shared transport, pacing, worker RNG and attempt cap.
+            slot.client = None
+            slot.state = slot.action = None
+            slot.phase = "need_hand"
+            save()
         except TimeoutError as exc:
             fail("INCOMPLETE_TIME_LIMIT", type(exc).__name__)
         except (ProtocolError, ValueError, RuntimeError) as exc:
@@ -687,12 +721,17 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
                     slot.pipe.send(dict(cmd="choose", decision_id=slot.decision_id,
                         reset=slot.decision_count == 1, view=slot.state.view, deadline=deadline))
                     slot.phase = "thinking"
-            if next_ordinal == total:
+            # A reservation counts until it is explicitly discarded. This includes
+            # in-flight hands, so simultaneous workers cannot overshoot the target.
+            reserved = next_ordinal - len(discarded)
+            if reserved == total:
                 for slot in slots:
                     if slot.phase == "need_hand":
                         slot.phase = "done"
             if all(slot.phase == "done" for slot in slots):
-                report["status"] = "COMPLETE"
+                if len(settled) != total or reserved != total:
+                    raise ProtocolError("Unaccounted hand at end of benchmark")
+                report["status"] = "COMPLETE_WITH_DISCARDS" if discarded else "COMPLETE"
                 break
             if in_flight is None:
                 for offset in range(workers):
@@ -701,10 +740,15 @@ def run_benchmark(experiment, output, *, variant, max_seconds=BENCHMARK_SECONDS,
                         continue
                     cursor = (slot.index + 1) % workers
                     if slot.phase == "need_hand":
-                        if next_ordinal >= total:
+                        if reserved >= total:
                             raise ProtocolError("Global hand budget exhausted")
                         slot.ordinal = next_ordinal
                         next_ordinal += 1
+                        if slot.client is None:
+                            slot.client = SlumbotClient(action_menu=menu, transport=transport)
+                            slot.session_index += 1
+                            slot.session_attempts = 0
+                        slot.session_attempts += 1
                         slot.attempted += 1
                         report["play_started"] = True
                         slot.state = None

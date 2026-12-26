@@ -47,17 +47,23 @@ TASK_MAX_SECONDS = reference.TASK_MAX_SECONDS
 PUBLICATION_RESERVE_SECONDS = reference.PUBLICATION_RESERVE_SECONDS
 # The launcher and all spawned scoring processes use the same immutable profile.
 EXTENSION_PROFILE = os.environ.get("HUNL_COMBINED_EXTENSION", "")
-if EXTENSION_PROFILE not in ("", "16k", "resume-2550"):
+if EXTENSION_PROFILE not in ("", "16k", "resume-496"):
     raise ValueError("Unknown HUNL_COMBINED_EXTENSION profile")
-RESUME_16K = EXTENSION_PROFILE == "resume-2550"
+RESUME_16K = EXTENSION_PROFILE == "resume-496"
 EXTEND_16K = EXTENSION_PROFILE == "16k" or RESUME_16K
 FIRST_EXTENSION = RUN_NAMES["combined"]
 FIRST_EXTENSION_URI = HISTORICAL_OUTPUT_URI.rsplit("/", 1)[0] + "/" + FIRST_EXTENSION
 INTERRUPTED_RUN = "hunl-p368-combined-slumbot-extension-8k-20261222"
 INTERRUPTED_URI = HISTORICAL_OUTPUT_URI.rsplit("/", 1)[0] + "/" + INTERRUPTED_RUN
-INTERRUPTED_ATTEMPTS = 5450
-INTERRUPTED_SETTLED = 5446
 EXTENSION_CAP = 8000
+# Historical caps and attempts are audit fields. Only settled results
+# contribute to the new target, including when continuing a failed job.
+INTERRUPTED = {
+    "partial_": dict(run=INTERRUPTED_RUN, cap=8000, attempts=5450, settled=5446, seed=36822101),
+    "retry_": dict(run=INTERRUPTED_RUN + "-r2", cap=2550, attempts=2062, settled=2058, seed=36824101),
+}
+PRIOR_SETTLED = sum(row["settled"] for row in INTERRUPTED.values())
+PRIOR_ATTEMPTS = sum(row["attempts"] for row in INTERRUPTED.values())
 HISTORY_SOURCES = {name: HISTORICAL_OUTPUT_URI + "/benchmark/" + name
                    for name in HISTORICAL_FILES}
 if EXTEND_16K:
@@ -83,39 +89,44 @@ if EXTEND_16K:
         HISTORICAL_SIZES[key] = size
 
 if RESUME_16K:
-    # All prior reservations count, even if no score or provider hand ID arrived.
-    EXPERIMENT = "hunl_p368_combined_slumbot_remaining_2550_v1"
-    RUN_NAMES = {"combined": INTERRUPTED_RUN + "-r2"}
-    TOTAL_HANDS = EXTENSION_CAP - INTERRUPTED_ATTEMPTS
-    ACTION_SEEDS = {"combined": 36824101}
+    EXPERIMENT = "hunl_p368_combined_slumbot_remaining_496_v1"
+    RUN_NAMES = {"combined": INTERRUPTED_RUN + "-r3"}
+    TOTAL_HANDS = EXTENSION_CAP - PRIOR_SETTLED
+    ACTION_SEEDS = {"combined": 36826101}
     BENCHMARK_SECONDS = 12 * 3600
     TASK_MAX_SECONDS = SETUP_MAX_SECONDS + BENCHMARK_SECONDS + PUBLICATION_RESERVE_SECONDS
-    for name, generation, size, digest in (
-        ("report.json", 1798032875723547, 506733,
+    for prefix, name, generation, size, digest in (
+        ("partial_", "report.json", 1798032875723547, 506733,
          "5d120afe4d5c3a41d5d40c1b63fc7a153707fc3ecdd31fdc1e83edb54668f8f3"),
-        ("hand_results.jsonl", 1798032878558377, 24649027,
+        ("partial_", "hand_results.jsonl", 1798032878558377, 24649027,
          "8ebcf311224fdf674cdd862f6d37d4449be9aaa60dcb90b0e5bc965cd82adeac"),
+        ("retry_", "report.json", 1798126343354929, 339846,
+         "6fda99fef5fab513c7414d1076b39fd92dff74ff8ab27485cc01fd9f272dbaa8"),
+        ("retry_", "hand_results.jsonl", 1798126344747924, 9200642,
+         "d16542754fff0199922e37424ae46e4ce409f06d409f8b0e02ddf28f3aaa11ab"),
     ):
-        key = "partial_" + name
-        HISTORY_SOURCES[key] = INTERRUPTED_URI + "/benchmark/" + name
+        key = prefix + name
+        root = HISTORICAL_OUTPUT_URI.rsplit("/", 1)[0]
+        HISTORY_SOURCES[key] = root + "/" + INTERRUPTED[prefix]["run"] + "/benchmark/" + name
         HISTORICAL_FILES[key] = digest
         HISTORICAL_GENERATIONS[key] = generation
         HISTORICAL_SIZES[key] = size
 
 
-def validate_interrupted_report(report):
+def validate_interrupted_report(report, prefix):
     """Require the pinned failed run and account for every open reservation."""
+    prior = INTERRUPTED[prefix]
     if (report.get("status") != "INCOMPLETE_PROVIDER_ERROR"
             or report.get("error_type") != "AmbiguousOutcome"
             or report.get("workers_stopped") is not True or report.get("variant") != "combined"
-            or report.get("total_hand_cap") != EXTENSION_CAP
-            or report.get("fresh_hand_attempts") != INTERRUPTED_ATTEMPTS
-            or report.get("completed_confirmation_hands") != INTERRUPTED_SETTLED
-            or len(report.get("unresolved_hands", [])) != INTERRUPTED_ATTEMPTS - INTERRUPTED_SETTLED
-            or report.get("worker_seeds") != list(range(36822101, 36822105))
+            or report.get("total_hand_cap") != prior["cap"]
+            or report.get("fresh_hand_attempts") != prior["attempts"]
+            or report.get("completed_confirmation_hands") != prior["settled"]
+            or len(report.get("unresolved_hands", [])) != prior["attempts"] - prior["settled"]
+            or report.get("worker_seeds") != list(range(prior["seed"], prior["seed"] + WORKERS))
             or report.get("search_config") != search_configuration()
-            or INTERRUPTED_ATTEMPTS + TOTAL_HANDS != EXTENSION_CAP):
-        raise ValueError("Interrupted Slumbot report does not match the remaining attempt budget")
+            or PRIOR_SETTLED + TOTAL_HANDS != EXTENSION_CAP):
+        raise ValueError("Interrupted Slumbot report does not match the settled hand budget")
 
 
 ACTION_SEED = ACTION_SEEDS["combined"]
@@ -154,6 +165,14 @@ def verify_tested_sources(variant=None, package=None):
 
 
 def experiment_design(variant="combined"):
+    result = _variant_design(variant)
+    result.update(provider_failure_limit=3, budget_unit="settled_hands",
+        assignment="Each discarded hand frees a place for a fresh deal with a new attempt ordinal.",
+        parallel_session_note="Four workers share a paced HTTP transport. Discard isolated ambiguous hands and start a fresh anonymous session on that worker. Stop after three provider failures without a settlement, on rate limits or on certificate errors.")
+    return result
+
+
+def _variant_design(variant):
     variant = validate_variant(variant)
     combined = variant == "combined"
     result = reference.experiment_design()
@@ -195,8 +214,10 @@ def experiment_design(variant="combined"):
             historical_worker_seeds=result["historical_worker_seeds"] + list(range(36821101, 36821105)),
             historical_pooling_scope="Two verified 4000-hand cohorts and 8000 fresh hands. Report the fresh sample separately and the pooled 16000 descriptively.")
     if RESUME_16K:
-        result.update(interrupted_run=INTERRUPTED_RUN, prior_attempts=INTERRUPTED_ATTEMPTS,
-            prior_settled=INTERRUPTED_SETTLED, extension_attempt_cap=EXTENSION_CAP,
-            historical_worker_seeds=result["historical_worker_seeds"] + list(range(36822101, 36822105)),
-            historical_pooling_scope="Preserve 5446 settled hands and four unresolved reservations. Add at most 2550 new hands. The cumulative sample remains incomplete.")
+        result.update(interrupted_runs=[row["run"] for row in INTERRUPTED.values()],
+            prior_attempts=PRIOR_ATTEMPTS, prior_settled=PRIOR_SETTLED,
+            extension_settled_target=EXTENSION_CAP,
+            historical_worker_seeds=result["historical_worker_seeds"] + list(range(36822101, 36822105))
+                                    + list(range(36824101, 36824105)),
+            historical_pooling_scope="Preserve 7504 settled hands. Add 496 settled hands to reach 8000.")
     return result

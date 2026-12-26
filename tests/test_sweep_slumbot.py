@@ -3,6 +3,7 @@ from copy import deepcopy
 from http.client import IncompleteRead
 import json
 import multiprocessing as mp
+import ssl
 from pathlib import Path
 import threading
 import time
@@ -150,7 +151,7 @@ class Sessions:
             if token is None:
                 assert path.endswith('/new_hand')
                 slot = len(self.servers)
-                assert slot < 4
+                assert slot < 4 or self.failed
                 self.servers.append(MockServer('slumbot', seed=700 + slot,
                     hero=slot % 2 if self.hero is None else self.hero))
             else:
@@ -241,19 +242,30 @@ def test_four_spawned_workers_pool_hands_and_exact_timing_without_credentials(po
 
 
 @pytest.mark.parametrize('failed_path', ['/new_hand', '/act'])
-def test_unknown_mutation_stops_every_session_without_retry_or_replacement(policy, tmp_path, failed_path):
+def test_unknown_mutation_retires_only_affected_session_without_replay(policy, tmp_path, failed_path):
     from hunl_escher import sweep_slumbot as parallel
     output = tmp_path / 'partial'
     server = Sessions(failed_path=failed_path)
     report = run_benchmark(policy, output, smoke=True, transport=server,
                                     _worker_target=cheap_worker)
-    assert report['status'] == 'INCOMPLETE_PROVIDER_ERROR'
-    assert server.failed and server.requests[-1][1].endswith(failed_path)
-    assert report['fresh_hand_attempts'] == sum(s.number for s in server.servers)
-    assert report['completed_confirmation_hands'] < report['fresh_hand_attempts'] <= 4
-    assert report['incomplete_sample_warning']
+    assert report['status'] == 'COMPLETE_WITH_DISCARDS'
+    assert server.failed and len(server.servers) == 5
+    worker = report['provider_failure']['worker_id']
+    assert len(server.servers[worker].requests) == (1 if failed_path == '/new_hand' else 2)
+    assert server.servers[4].requests[0][2] == {}
+    assert report['fresh_hand_attempts'] == sum(s.number for s in server.servers) == 9
+    assert report['completed_confirmation_hands'] == 8
+    assert report['discarded_hand_count'] == report['unresolved_hand_attempts'] == 1
+    assert report['discarded_hands'] == report['unresolved_hands']
+    hands = rows(output, 'hand_results.jsonl')
+    assert sorted(h['ordinal'] for h in hands) == sorted(set(range(9)) - {report['provider_failure']['ordinal']})
+    assert any(h['worker_id'] == worker and h['session_index'] == 1 and h['hand_id'] == 1 for h in hands)
+    assert report['total_winnings_bb'] == sum(h['raw_bb'] for h in hands)
+    assert report['completed_search_diagnostics']['resets'] == 8
+    assert report['estimate']['observations'] == [8]
+    assert report['incomplete_sample_warning'] is None and report['discard_warning']
     assert report['unresolved_hand_attempt']
-    assert report['estimate'] is None or not report['estimate']['full_fixed_sample']
+    assert report['estimate']['full_fixed_sample']
     assert server.maximum_active == 1
     failure = report['provider_failure']
     assert failure['operation'] == failed_path[1:]
@@ -262,13 +274,36 @@ def test_unknown_mutation_stops_every_session_without_retry_or_replacement(polic
     assert failure['dispatch_to_detection_seconds'] >= 0
     assert any((row['worker_id'], row['ordinal']) == (failure['worker_id'], failure['ordinal'])
                for row in report['unresolved_hands'])
-    assert rows(output, 'hands.jsonl')[-1]['event'] == 'provider_failure'
+    assert sum(r['event'] == 'provider_failure' for r in rows(output, 'hands.jsonl')) == 1
+    assert not any('SECRET_TOKEN' in p.read_text() for p in output.glob('*.json*'))
     assert 'simulated lost response' not in (output / 'report.json').read_text()
+
+
+def test_replacements_cover_multiple_discards_including_last_reservation(policy, tmp_path):
+    class IntermittentSessions(Sessions):
+        def request(self, method, path, body=None):
+            response = super().request(method, path, body)
+            if path.endswith('/new_hand') and sum(s.number for s in self.servers) in (1, 2, 10):
+                self.failed = True
+                raise AmbiguousOutcome('lost response')
+            return response
+
+    wire = IntermittentSessions()
+    report = run_benchmark(policy, tmp_path / 'last', smoke=True, transport=wire,
+                           _worker_target=cheap_worker)
+    assert report['status'] == 'COMPLETE_WITH_DISCARDS'
+    assert [h['ordinal'] for h in report['discarded_hands']] == [0, 1, 9]
+    assert report['unresolved_hand_attempts'] == 3
+    assert report['completed_confirmation_hands'] == 8
+    assert report['remaining_settled_hands'] == 0
+    assert sum(s.number for s in wire.servers) == 11
 
 
 @pytest.mark.parametrize('error,category,code', [
     (HTTPError('https://private.invalid/SECRET', 503, 'SECRET', {}, None), 'http_status', 503),
     (HTTPError('https://private.invalid/SECRET', 429, 'SECRET', {}, None), 'http_status', 429),
+    (URLError(ssl.SSLCertVerificationError('SECRET')), 'certificate', None),
+    (URLError(ssl.SSLError('SECRET')), 'tls', None),
     (URLError(TimeoutError('SECRET')), 'timeout', None),
     (ConnectionResetError('SECRET'), 'connection', None),
     (IncompleteRead(b'SECRET'), 'http_protocol', None),
@@ -285,11 +320,14 @@ def test_failed_post_preserves_only_safe_transport_details(policy, tmp_path, err
     transport.opener = SimpleNamespace(open=open_request)
     output = tmp_path / 'failed'
     report = run_benchmark(policy, output, smoke=True, transport=transport, _worker_target=cheap_worker)
-    assert calls == ['POST']
+    limit = 1 if code == 429 or category == 'certificate' else 3
+    assert calls == ['POST'] * limit
     assert report['status'] == 'INCOMPLETE_PROVIDER_ERROR' and report['workers_stopped']
-    assert report['fresh_hand_attempts'] == 1 and report['completed_confirmation_hands'] == 0
+    assert report['fresh_hand_attempts'] == limit and report['completed_confirmation_hands'] == 0
+    assert report['discarded_hand_count'] == limit - 1
+    assert sorted(h['ordinal'] for h in report['unresolved_hands']) == list(range(limit))
     failure = report['provider_failure']
-    assert failure['operation'] == 'new_hand' and failure['ordinal'] == 0
+    assert failure['operation'] == 'new_hand' and failure['ordinal'] == limit - 1
     assert failure['category'] == category and failure.get('http_status') == code
     assert failure['ambiguous'] and not failure['retried']
     assert json.loads((output / 'report.json').read_text())['provider_failure'] == failure
@@ -442,8 +480,10 @@ def test_production_design_uses_four_isolated_12_thread_sessions():
     assert combined.search_configuration()['late_iterations'] == 1048576
 
 
-def test_full_production_count_uses_dynamic_global_queue_and_no_extra_hands(policy, tmp_path, monkeypatch):
-    """Exercise the 4,000-hand branch offline; server folds every opening hand."""
+@pytest.mark.parametrize("target,losses", [(4000, set()), (8000, {17, 4001, 8002})])
+def test_full_production_count_uses_dynamic_global_queue_and_no_extra_hands(
+        policy, tmp_path, monkeypatch, target, losses):
+    """Lose three responses including the last reservation for the 8,000th score."""
     from concurrent.futures import Future
     from hunl_escher import sweep_slumbot as compiled
     from hunl_escher.p128_benchmark import verified_candidate
@@ -451,6 +491,9 @@ def test_full_production_count_uses_dynamic_global_queue_and_no_extra_hands(poli
     spec, identity = verified_candidate(policy, policy_hours=368, smoke=True)
     monkeypatch.setattr(compiled, 'verified_candidate', lambda *a, **k: (spec, identity))
     monkeypatch.setattr(compiled, '_search_worker', cheap_worker)
+    monkeypatch.setattr(compiled, "TOTAL_HANDS", target)
+    design = dict(compiled.experiment_design("combined"), total_hand_cap=target)
+    monkeypatch.setattr(compiled, "experiment_design", lambda variant: design)
     events = []
     class MemoryJournal:
         def __init__(self, path): self.name = path.name
@@ -483,16 +526,20 @@ def test_full_production_count_uses_dynamic_global_queue_and_no_extra_hands(poli
                 token = str(len(self.counts))
                 self.counts[token] = 0
             self.counts[token] += 1
+            if sum(self.counts.values()) in losses:
+                raise AmbiguousOutcome("lost terminal response")
             return dict(payload, token=token)
     wire = TerminalWire()
     monkeypatch.setattr(compiled, 'JSONTransport', lambda *a, **k: wire)
     report = run_benchmark(policy, tmp_path / 'full-count')
-    assert report['status'] == 'COMPLETE' and report['workers_stopped']
-    assert report['fresh_hand_attempts'] == report['completed_confirmation_hands'] == 4000
-    assert sum(wire.counts.values()) == 4000 and len(wire.counts) == 4
+    assert report['status'] == ('COMPLETE_WITH_DISCARDS' if losses else 'COMPLETE')
+    assert report['workers_stopped'] and report['completed_confirmation_hands'] == target
+    attempts = target + len(losses)
+    assert report['fresh_hand_attempts'] == sum(wire.counts.values()) == attempts
+    assert {h['ordinal'] + 1 for h in report['discarded_hands']} == losses
     hands = [row for name, event, row in events if event == 'hand_result']
-    assert sorted(row['ordinal'] for row in hands) == list(range(4000))
-    assert len({(row['worker_id'], row['hand_id']) for row in hands}) == 4000
+    assert {row['ordinal'] + 1 for row in hands} == set(range(1, attempts + 1)) - losses
+    assert len({(row['worker_id'], row['session_index'], row['hand_id']) for row in hands}) == target
     assert report['decision_timing']['count'] == 0
     assert report['estimate']['full_fixed_sample']
 
