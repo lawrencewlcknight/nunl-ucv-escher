@@ -16,6 +16,7 @@ from hunl_escher import range_dcfr_cloud as cloud
 from hunl_escher import range_dcfr_extension as extension
 from hunl_escher import range_dcfr_followup as followup
 from hunl_escher import range_v2_cloud as v2
+from hunl_escher import offline_preflop_cloud as offline
 from hunl_escher import sweep_slumbot_cloud as slumbot
 
 DEFAULT_RUN_NAME = "hunl-p368-range-dcfr-search-20261222"
@@ -23,6 +24,20 @@ DEFAULT_OUTPUT = Path("outputs") / ("cloud-" + DEFAULT_RUN_NAME)
 
 
 def fixed_contract(study="screen"):
+    if study == "offline-preflop":
+        plan = fixed_contract("screen")
+        design = offline.design()
+        settings = plan["configurations"]["range_dcfr"]
+        plan.update(study=study, experiment=design["experiment"], runtime_revision=1,
+            bucket_location_type="region", bucket_location_verified_at_submission=True,
+            task_max_seconds=offline.TASK_SECONDS, evaluation_design=design,
+            configurations={name: dict(settings) for name in ("offline", "v1")},
+            publication_frequency="32 teacher positions, 64 payoff chunks or 32 duplicate pairs",
+            task_budget_includes="Setup, continuation estimates, solving, validation, paired play and publication",
+            training="Offline continuation approximation and preflop DCFR only", pilot_hands=0,
+            total_hands=design["hands"], fresh_groups=design["paired_deals"],
+            download_files=list(offline.ANALYTICS), reference_inputs=followup.pins("slumbot"))
+        return plan
     if study == "v2":
         plan = fixed_contract("screen")
         design = v2.design()
@@ -125,7 +140,7 @@ def validate_plan(plan):
         raise ValueError("Prepared range/DCFR contract changed")
     base.validate_plan(archive.original_plan(plan))
     if study != "screen":
-        expected = v2.RUN if study == "v2" else followup.RUNS[study]
+        expected = {"v2": v2.RUN, "offline-preflop": offline.RUN, **followup.RUNS}[study]
         if plan["job_name"] != expected or plan["uri"] != followup.ROOT + expected:
             raise ValueError("Use the dedicated range/DCFR follow-up job name and destination")
         return
@@ -152,7 +167,7 @@ def make_job(plan):
     study = plan.get("study", "screen")
     module = ("sweep_slumbot_cloud" if plan["slumbot"] else
               {"screen": "range_dcfr_cloud", "extension": "range_dcfr_extension",
-               "v2": "range_v2_cloud"}[study])
+               "v2": "range_v2_cloud", "offline-preflop": "offline_preflop_cloud"}[study])
     worker = ["python", "-m", "hunl_escher." + module, "--workspace", "/workspace/range-dcfr",
               "--source-uri", plan["source_uri"], "--output-uri", plan["uri"]]
     if plan["slumbot"]:
@@ -183,7 +198,10 @@ def verify_archive(path, study="screen"):
             raise ValueError("Missing native DCFR implementation")
         if study != "screen":
             bundle.getmember("hunl_escher/range_dcfr_followup.py")
-            if study == "v2":
+            if study == "offline-preflop":
+                for module in ("preflop", "continuation", "rollouts", "preflop_cloud", "preflop_evaluate"):
+                    bundle.getmember("hunl_escher/offline_" + module + ".py")
+            elif study == "v2":
                 for module in ("cloud", "model", "study", "private"):
                     bundle.getmember("hunl_escher/range_v2_" + module + ".py")
             else:
@@ -213,9 +231,8 @@ def submission_commands(directory, plan):
 
 
 def build_bundle(output=None, *, run_name=None, study="screen"):
-    if study == "v2":
-        run_name = run_name or v2.RUN
-    run_name = run_name or (DEFAULT_RUN_NAME if study == "screen" else followup.RUNS[study])
+    run_name = run_name or {"screen": DEFAULT_RUN_NAME, "v2": v2.RUN,
+                            "offline-preflop": offline.RUN, **followup.RUNS}[study]
     output = output or Path("outputs")/("cloud-"+run_name)
     plan = dict(fixed_contract(study), job_name=run_name, uri=base.DEFAULT_BUCKET+"/"+run_name,
                 source_sha256="0"*64)
@@ -281,7 +298,7 @@ def submit_prepared(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--study", choices=("screen", "v2", *followup.RUNS))
+    parser.add_argument("--study", choices=("screen", "v2", "offline-preflop", *followup.RUNS))
     parser.add_argument("--run-name")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--submit-prepared", type=Path)

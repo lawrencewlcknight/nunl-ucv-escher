@@ -69,7 +69,8 @@ def _worker(pipe, cpus, checkpoint, stage, assets, deadline):
         pipe.close()
 
 
-def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, first_id=0, worker=None):
+def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, first_id=0, worker=None,
+             single_cpu_workers=False):
     from .combined_affinity import allocate_cpu_sets
     from .sweep_weight_evaluate import _stop
     context = mp.get_context("spawn")
@@ -77,10 +78,13 @@ def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, fir
     report["workers_stopped"] = False
     next_id = first_id
     end_id = first_id + count
-    if count < 2:
-        raise ValueError("Both workers require work")
     try:
-        for cpus in allocate_cpu_sets(2, 12):
+        teams = allocate_cpu_sets(2, 12)
+        if single_cpu_workers:
+            teams = [[cpu] for team in teams for cpu in team]
+        if count < len(teams):
+            raise ValueError("Every worker requires work")
+        for cpus in teams:
             parent, child = context.Pipe()
             process = context.Process(target=worker or _worker, args=(child, cpus, checkpoint, stage, assets, deadline))
             process.start()
