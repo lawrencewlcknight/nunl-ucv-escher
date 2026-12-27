@@ -20,6 +20,10 @@ The [Range/DCFR v2 study](docs/p368_range_dcfr_v2.md) tests opponent ranges
 inferred across all four streets against frozen Range/DCFR v1. A separate
 offline analysis fits a private Slumbot calibration using historical actions.
 
+The [multi-range DCFR experiment](docs/p368_multi_range_dcfr.md) tests whether
+hedging against several plausible opponent ranges improves general v2. It
+compares both agents on the same public paths against four simulated opponents.
+
 The [offline preflop DCFR experiment](docs/p368_offline_preflop_dcfr.md) replaces
 the preflop policy for one player and keeps Range/DCFR v1 fixed after the flop
 is dealt. It compares the agents on 600 new deals, reversing seats on each.

@@ -7,7 +7,9 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
+import time
 
 import launch_parallel_search as base
 import launch_full_root_search as archive
@@ -16,6 +18,7 @@ from hunl_escher import range_dcfr_cloud as cloud
 from hunl_escher import range_dcfr_extension as extension
 from hunl_escher import range_dcfr_followup as followup
 from hunl_escher import range_v2_cloud as v2
+from hunl_escher import multi_range_cloud as multi
 from hunl_escher import offline_preflop_cloud as offline
 from hunl_escher import sweep_slumbot_cloud as slumbot
 
@@ -24,6 +27,19 @@ DEFAULT_OUTPUT = Path("outputs") / ("cloud-" + DEFAULT_RUN_NAME)
 
 
 def fixed_contract(study="screen"):
+    if study == "multi-range":
+        plan = fixed_contract("screen")
+        design = multi.design()
+        settings = dict(plan["configurations"]["range_dcfr"], seed=design["seed"])
+        plan.update(study=study, experiment=design["experiment"], runtime_revision=1,
+            bucket_location_type="region", bucket_location_verified_at_submission=True,
+            task_max_seconds=multi.TASK_SECONDS, evaluation_design=design,
+            configurations={name: dict(settings) for name in ("robust", "control")},
+            publication_frequency="8 turn positions plus stage boundaries and final",
+            task_budget_includes="Bootstrap, verification, reach survey, paired evaluation and publication",
+            training=False, pilot_hands=0, total_hands=None, fresh_groups=multi.TARGET,
+            download_files=list(multi.ANALYTICS), reference_inputs=followup.pins("slumbot"))
+        return plan
     if study == "offline-preflop":
         plan = fixed_contract("screen")
         design = offline.design()
@@ -140,7 +156,8 @@ def validate_plan(plan):
         raise ValueError("Prepared range/DCFR contract changed")
     base.validate_plan(archive.original_plan(plan))
     if study != "screen":
-        expected = {"v2": v2.RUN, "offline-preflop": offline.RUN, **followup.RUNS}[study]
+        expected = {"v2": v2.RUN, "offline-preflop": offline.RUN, "multi-range": multi.RUN,
+                    **followup.RUNS}[study]
         if plan["job_name"] != expected or plan["uri"] != followup.ROOT + expected:
             raise ValueError("Use the dedicated range/DCFR follow-up job name and destination")
         return
@@ -167,7 +184,8 @@ def make_job(plan):
     study = plan.get("study", "screen")
     module = ("sweep_slumbot_cloud" if plan["slumbot"] else
               {"screen": "range_dcfr_cloud", "extension": "range_dcfr_extension",
-               "v2": "range_v2_cloud", "offline-preflop": "offline_preflop_cloud"}[study])
+               "v2": "range_v2_cloud", "offline-preflop": "offline_preflop_cloud",
+               "multi-range": "multi_range_cloud"}[study])
     worker = ["python", "-m", "hunl_escher." + module, "--workspace", "/workspace/range-dcfr",
               "--source-uri", plan["source_uri"], "--output-uri", plan["uri"]]
     if plan["slumbot"]:
@@ -198,7 +216,11 @@ def verify_archive(path, study="screen"):
             raise ValueError("Missing native DCFR implementation")
         if study != "screen":
             bundle.getmember("hunl_escher/range_dcfr_followup.py")
-            if study == "offline-preflop":
+            if study == "multi-range":
+                for module in ("cloud", "search", "value", "analysis", "study", "checks"):
+                    bundle.getmember("hunl_escher/multi_range_" + module + ".py")
+                bundle.getmember("hunl_escher/multi_range_kernel.cpp")
+            elif study == "offline-preflop":
                 for module in ("preflop", "continuation", "rollouts", "preflop_cloud", "preflop_evaluate"):
                     bundle.getmember("hunl_escher/offline_" + module + ".py")
             elif study == "v2":
@@ -208,6 +230,8 @@ def verify_archive(path, study="screen"):
                 bundle.getmember("hunl_escher/range_dcfr_extension.py" if study == "extension"
                                  else "hunl_escher/sweep_slumbot_cloud.py")
             frozen = dict(followup.FROZEN)
+            if study == "multi-range":
+                frozen.update(multi.V2_FILES)
             if study in ("slumbot-c4", followup.N4D_EXTENSION):
                 frozen.update(followup.N4D_SLUMBOT_FILES)
             for name, digest in frozen.items():
@@ -232,7 +256,7 @@ def submission_commands(directory, plan):
 
 def build_bundle(output=None, *, run_name=None, study="screen"):
     run_name = run_name or {"screen": DEFAULT_RUN_NAME, "v2": v2.RUN,
-                            "offline-preflop": offline.RUN, **followup.RUNS}[study]
+                            "offline-preflop": offline.RUN, "multi-range": multi.RUN, **followup.RUNS}[study]
     output = output or Path("outputs")/("cloud-"+run_name)
     plan = dict(fixed_contract(study), job_name=run_name, uri=base.DEFAULT_BUCKET+"/"+run_name,
                 source_sha256="0"*64)
@@ -269,8 +293,62 @@ def validate_prepared(directory):
     return plan
 
 
-def submit_prepared(directory):
+def await_v2(plan, wait):
+    end = time.monotonic()+50*3600
+    previous = None
+    while True:
+        state = subprocess.run(["gcloud", "batch", "jobs", "describe", v2.RUN,
+            "--project", plan["project"], "--location", plan["region"], "--format=value(status.state)"],
+            check=True, capture_output=True, text=True, timeout=120).stdout.strip()
+        if state == "SUCCEEDED":
+            return
+        if state not in {"QUEUED", "SCHEDULED", "RUNNING"}:
+            raise RuntimeError(f"v2 state {state!r} cannot supply a verified general model")
+        if not wait:
+            raise RuntimeError(f"v2 is {state}. Use --wait-for-v2 to wait locally before submission.")
+        if state != previous:
+            print(f"v2 is {state}. Waiting locally before staging the multi-range job.", file=sys.stderr)
+            previous = state
+        if time.monotonic() >= end:
+            raise TimeoutError("Local v2 wait expired without staging the new job")
+        time.sleep(300)
+
+
+def resolve_v2():
+    """Read small records only, then pin the model to one exact GCS generation."""
+    records, receipt = {}, {}
+    for name, uri in multi.INPUTS.items():
+        meta = json.loads(subprocess.run(["gcloud", "storage", "objects", "describe", uri,
+            "--format=json"], check=True, capture_output=True, timeout=120).stdout)
+        generation, size = str(meta["generation"]), int(meta["size"])
+        if not generation.isdigit() or size <= 0:
+            raise ValueError("Invalid object metadata for "+name)
+        receipt[name] = dict(uri=uri, generation=generation, size=size)
+        if name in multi.RECORDS:
+            if size > 8*1024*1024:
+                raise ValueError("Oversize v2 record")
+            raw = subprocess.run(["gcloud", "storage", "cat", uri+"#"+generation],
+                                 check=True, capture_output=True, timeout=120).stdout
+            if len(raw) != size:
+                raise ValueError("Truncated v2 record")
+            records[name] = json.loads(raw)
+            receipt[name]["sha256"] = hashlib.sha256(raw).hexdigest()
+    model = multi.check_records(records)
+    if receipt["general.npz"]["size"] != model["bytes"]:
+        raise ValueError("General model and manifest disagree")
+    receipt["general.npz"]["sha256"] = model["sha256"]
+    return receipt
+
+
+def submit_prepared(directory, *, wait_for_v2=False):
     plan = validate_prepared(directory)
+    is_multi = plan.get("study") == "multi-range"
+    if wait_for_v2 and not is_multi:
+        raise ValueError("--wait-for-v2 applies only to the multi-range study")
+    if is_multi:
+        await_v2(plan, wait_for_v2)
+        if validate_prepared(directory) != plan:
+            raise ValueError("Prepared bundle changed during the v2 wait")
     archive.verify_bucket_location(plan)
     base.verify_remote_manifest(plan)
     result = subprocess.run(["gcloud", "batch", "jobs", "list", "--project", plan["project"],
@@ -291,14 +369,25 @@ def submit_prepared(directory):
             metadata = json.loads(result.stdout)
             if str(metadata["generation"]) != pin["generation"] or int(metadata["size"]) != pin["size"]:
                 raise ValueError("Pinned range/DCFR input changed before staging")
-    for command in plan["commands"]:
+    receipt = resolve_v2() if is_multi else None
+    for command in plan["commands"][:-1]:
         subprocess.run(command, check=True, timeout=300)
+    if is_multi:
+        prefix = plan["uri"]+"/inputs/v2/"
+        copy = ["gcloud", "storage", "cp", "--if-generation-match=0"]
+        for name, pin in receipt.items():
+            subprocess.run([*copy, pin["uri"]+"#"+pin["generation"], prefix+name], check=True, timeout=300)
+        subprocess.run([*copy, "-", prefix+"receipt.json"], input=json.dumps(receipt).encode(),
+                       check=True, timeout=120)
+    subprocess.run(plan["commands"][-1], check=True, timeout=300)
     return plan
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--study", choices=("screen", "v2", "offline-preflop", *followup.RUNS))
+    parser.add_argument("--study", choices=("screen", "v2", "offline-preflop", "multi-range", *followup.RUNS))
+    parser.add_argument("--wait-for-v2", action="store_true",
+                        help="Wait locally up to 50 hours for v2 before submitting multi-range")
     parser.add_argument("--run-name")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--submit-prepared", type=Path)
@@ -306,8 +395,10 @@ def main():
     if args.submit_prepared:
         if args.run_name or args.output or args.study:
             parser.error("Submission accepts only --submit-prepared")
-        plan = submit_prepared(args.submit_prepared)
+        plan = submit_prepared(args.submit_prepared, wait_for_v2=args.wait_for_v2)
     else:
+        if args.wait_for_v2:
+            parser.error("--wait-for-v2 requires --submit-prepared")
         plan = build_bundle(args.output, run_name=args.run_name, study=args.study or "screen")
     print(json.dumps(plan, indent=2))
 
