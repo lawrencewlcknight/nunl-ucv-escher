@@ -24,6 +24,10 @@ The [multi-range DCFR experiment](docs/p368_multi_range_dcfr.md) tests whether
 hedging against several plausible opponent ranges improves general v2. It
 compares both agents on the same public paths against four simulated opponents.
 
+The [continual river re-solving study](docs/p368_continual_dcfr.md) compares
+general v2 with a river solver that inherits turn strategies and protects
+opponent counterfactual values. Each shared turn counts as one observation.
+
 The [offline preflop DCFR experiment](docs/p368_offline_preflop_dcfr.md) replaces
 the preflop policy for one player and keeps Range/DCFR v1 fixed after the flop
 is dealt. It compares the agents on 600 new deals, reversing seats on each.

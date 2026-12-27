@@ -53,9 +53,9 @@ def interval(cells, column, complete):
                 df=min(dfs), exploratory=True, conclusion=conclusion)
 
 
-def diagnostics(rows):
+def diagnostics(rows, roles=ROLES):
     out = {}
-    for role in ROLES:
+    for role in roles:
         out[role] = {}
         for street in (2, 3):
             data = [d for r in rows for d in r["decisions"] if d["role"] == role and d["street"] == street]
@@ -73,7 +73,7 @@ def diagnostics(rows):
     return out
 
 
-def summarize(rows, survey, target, survey_chunks):
+def summarize(rows, survey, target, survey_chunks, *, roles=ROLES, subgroups=("large", "high_disagreement")):
     if (not {r["index"] for r in rows} <= set(range(target))
             or not {r["index"] for r in survey} <= set(range(survey_chunks))):
         raise ValueError("Out-of-plan observation")
@@ -110,7 +110,7 @@ def summarize(rows, survey, target, survey_chunks):
             comparison.update(independent_positions_for_5_bb100=n,
                               projected_reach_deals=n*sum(c[1] for c in cells)//target)
     conditional = {}
-    for label in ("large", "high_disagreement"):
+    for label in subgroups:
         obs = [r for r in rows if r[label]]
         conditional[label] = dict(positions=len(obs), units="bb per selected turn position",
              mean_delta_bb=float(np.mean([r["delta_bb"] for r in obs])) if obs else None,
@@ -120,7 +120,7 @@ def summarize(rows, survey, target, survey_chunks):
         worst = min(opponents, key=lambda key: opponents[key]["bb_per_100"])
     return dict(complete_sample=complete, positions=len(rows), strata=breakdown,
                 result=result, by_opponent=opponents, least_favourable_comparison=worst,
-                precision=comparison, conditional=conditional, engineering=diagnostics(rows))
+                precision=comparison, conditional=conditional, engineering=diagnostics(rows, roles))
 
 
 def summary(report):

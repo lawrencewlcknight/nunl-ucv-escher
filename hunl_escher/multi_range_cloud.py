@@ -81,8 +81,8 @@ def check_records(records):
     return model
 
 
-def stage_inputs(assets, uri):
-    if uri != cfg.ROOT+RUN:
+def stage_inputs(assets, uri, *, run=RUN):
+    if uri != cfg.ROOT+run:
         raise ValueError("Unexpected study destination")
     for name in cfg.pins("slumbot"):
         storage("cp", uri+"/inputs/range-dcfr/"+name, assets/name)
@@ -114,14 +114,18 @@ def stage_inputs(assets, uri):
     return receipt, predictor
 
 
-def _worker(pipe, cpus, checkpoint, stage, assets, deadline):
+def _worker(pipe, cpus, checkpoint, stage, assets, deadline, *, continual=False):
     try:
         from .combined_affinity import apply_cpu_set
         apply_cpu_set(cpus)
         from .full_root_evaluate import _initialize
         game, blueprint = _initialize(checkpoint, None)
-        from .multi_range_search import library
-        from .multi_range_study import position, survey
+        if continual:
+            from .continual_search import library
+            from .continual_study import position, survey
+        else:
+            from .multi_range_search import library
+            from .multi_range_study import position, survey
         from .range_v2_model import PredictorV2
         if stage == "positions":
             library()
@@ -143,8 +147,14 @@ def _worker(pipe, cpus, checkpoint, stage, assets, deadline):
         pipe.close()
 
 
-def run_worker(workspace, source_uri, output_uri):
-    if source_uri != benchmark_profile(368)["uri"] or output_uri != cfg.ROOT+RUN:
+def run_worker(workspace, source_uri, output_uri, *, continual=False):
+    if continual:
+        from . import continual_cloud as experiment
+        run, worker, spec = experiment.RUN, experiment.worker, experiment.design()
+    else:
+        run, worker, spec = RUN, _worker, design()
+    target, chunks = spec["positions"], spec["reach_chunks"]
+    if source_uri != benchmark_profile(368)["uri"] or output_uri != cfg.ROOT+run:
         raise ValueError("Unpinned source or destination")
     started = int(os.environ["RANGE_DCFR_STARTED"])
     elapsed = time.time()-started
@@ -154,9 +164,9 @@ def run_worker(workspace, source_uri, output_uri):
     root = Path(workspace)
     output = root/"analytics"
     output.mkdir(parents=True, exist_ok=False)
-    write_json(output/"design.json", design())
-    report = dict(experiment=design()["experiment"], status="RUNNING", stage="PREPARING",
-                  workers_stopped=True, started_unix=started, target=TARGET, positions=0,
+    write_json(output/"design.json", spec)
+    report = dict(experiment=spec["experiment"], status="RUNNING", stage="PREPARING",
+                  workers_stopped=True, started_unix=started, target=target, positions=0,
                   reach_deals=0, live_slumbot_hands=0)
     reach, rows = [], []
 
@@ -189,23 +199,27 @@ def run_worker(workspace, source_uri, output_uri):
         assets = checkpoint.parent
         from .full_root_evaluate import _initialize
         game, blueprint = _initialize(checkpoint, None)
-        receipt, predictor = stage_inputs(assets, output_uri)
+        receipt, predictor = (stage_inputs(assets, output_uri, run=run) if continual
+                              else stage_inputs(assets, output_uri))
         write_json(output/"source_verification.json", dict(archive=integrity, policy=meta,
                    frozen=reference, inputs=cfg.pins("slumbot"), v2=receipt))
-        from .multi_range_checks import check_model, preflight
+        if continual:
+            from .continual_checks import check_model, preflight
+        else:
+            from .multi_range_checks import check_model, preflight
         checks = preflight()
         checks["staged_model"] = check_model(game, blueprint, predictor)
         write_json(output/"preflight.json", checks)
         del game, blueprint, predictor
-        for stage, count in (("reach", CHUNKS), ("positions", TARGET)):
+        for stage, count in (("reach", chunks), ("positions", target)):
             report["stage"] = stage
             publish()
-            parallel(stage, count, checkpoint, assets, deadline, consume, report, worker=_worker,
+            parallel(stage, count, checkpoint, assets, deadline, consume, report, worker=worker,
                      single_cpu_workers=stage == "reach")
             if not report["workers_stopped"]:
                 raise RuntimeError("Worker shutdown unconfirmed")
-        if (len(reach) != CHUNKS or len(rows) != TARGET
-                or any(r["trials"] != design()["reach_deals_per_chunk"] for r in reach)):
+        if (len(reach) != chunks or len(rows) != target
+                or any(r["trials"] != spec["reach_deals_per_chunk"] for r in reach)):
             raise ValueError("Incomplete study")
         report.update(status="COMPLETE", stage="COMPLETE")
     except TimeoutError as exc:
@@ -215,8 +229,11 @@ def run_worker(workspace, source_uri, output_uri):
         raise
     finally:
         try:
-            from .multi_range_analysis import summarize, summary
-            report.update(summarize(rows, reach, TARGET, CHUNKS))
+            if continual:
+                from .continual_analysis import summarize, summary
+            else:
+                from .multi_range_analysis import summarize, summary
+            report.update(summarize(rows, reach, target, chunks))
             if report["status"] != "COMPLETE" and report["result"]:
                 report["result"]["conclusion"] = "incomplete"
             (output/"summary.md").write_text(summary(report))
@@ -228,7 +245,7 @@ def run_worker(workspace, source_uri, output_uri):
     return report
 
 
-def main():
+def main(*, continual=False):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("workspace", "source-uri", "output-uri"):
         parser.add_argument("--"+name, required=True)
@@ -237,7 +254,7 @@ def main():
         raise KeyboardInterrupt("Batch task terminated")
 
     signal.signal(signal.SIGTERM, interrupt)
-    if run_worker(**vars(parser.parse_args()))["status"] != "COMPLETE":
+    if run_worker(**vars(parser.parse_args()), continual=continual)["status"] != "COMPLETE":
         raise SystemExit(1)
 
 

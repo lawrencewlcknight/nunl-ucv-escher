@@ -19,6 +19,7 @@ from hunl_escher import range_dcfr_extension as extension
 from hunl_escher import range_dcfr_followup as followup
 from hunl_escher import range_v2_cloud as v2
 from hunl_escher import multi_range_cloud as multi
+from hunl_escher import continual_cloud as continual
 from hunl_escher import offline_preflop_cloud as offline
 from hunl_escher import sweep_slumbot_cloud as slumbot
 
@@ -26,19 +27,23 @@ DEFAULT_RUN_NAME = "hunl-p368-range-dcfr-search-20261222"
 DEFAULT_OUTPUT = Path("outputs") / ("cloud-" + DEFAULT_RUN_NAME)
 
 
+V2_STUDIES = {"multi-range": multi, "continual": continual}
+
+
 def fixed_contract(study="screen"):
-    if study == "multi-range":
+    if study in V2_STUDIES:
+        module = V2_STUDIES[study]
         plan = fixed_contract("screen")
-        design = multi.design()
+        design = module.design()
         settings = dict(plan["configurations"]["range_dcfr"], seed=design["seed"])
         plan.update(study=study, experiment=design["experiment"], runtime_revision=1,
             bucket_location_type="region", bucket_location_verified_at_submission=True,
-            task_max_seconds=multi.TASK_SECONDS, evaluation_design=design,
-            configurations={name: dict(settings) for name in ("robust", "control")},
+            task_max_seconds=module.TASK_SECONDS, evaluation_design=design,
+            configurations={name: dict(settings) for name in (design["candidate"], "control")},
             publication_frequency="8 turn positions plus stage boundaries and final",
             task_budget_includes="Bootstrap, verification, reach survey, paired evaluation and publication",
-            training=False, pilot_hands=0, total_hands=None, fresh_groups=multi.TARGET,
-            download_files=list(multi.ANALYTICS), reference_inputs=followup.pins("slumbot"))
+            training=False, pilot_hands=0, total_hands=None, fresh_groups=module.TARGET,
+            download_files=list(module.ANALYTICS), reference_inputs=followup.pins("slumbot"))
         return plan
     if study == "offline-preflop":
         plan = fixed_contract("screen")
@@ -156,7 +161,7 @@ def validate_plan(plan):
         raise ValueError("Prepared range/DCFR contract changed")
     base.validate_plan(archive.original_plan(plan))
     if study != "screen":
-        expected = {"v2": v2.RUN, "offline-preflop": offline.RUN, "multi-range": multi.RUN,
+        expected = {"v2": v2.RUN, "offline-preflop": offline.RUN, "multi-range": multi.RUN, "continual": continual.RUN,
                     **followup.RUNS}[study]
         if plan["job_name"] != expected or plan["uri"] != followup.ROOT + expected:
             raise ValueError("Use the dedicated range/DCFR follow-up job name and destination")
@@ -185,7 +190,7 @@ def make_job(plan):
     module = ("sweep_slumbot_cloud" if plan["slumbot"] else
               {"screen": "range_dcfr_cloud", "extension": "range_dcfr_extension",
                "v2": "range_v2_cloud", "offline-preflop": "offline_preflop_cloud",
-               "multi-range": "multi_range_cloud"}[study])
+               "multi-range": "multi_range_cloud", "continual": "continual_cloud"}[study])
     worker = ["python", "-m", "hunl_escher." + module, "--workspace", "/workspace/range-dcfr",
               "--source-uri", plan["source_uri"], "--output-uri", plan["uri"]]
     if plan["slumbot"]:
@@ -216,10 +221,14 @@ def verify_archive(path, study="screen"):
             raise ValueError("Missing native DCFR implementation")
         if study != "screen":
             bundle.getmember("hunl_escher/range_dcfr_followup.py")
-            if study == "multi-range":
+            if study in V2_STUDIES:
                 for module in ("cloud", "search", "value", "analysis", "study", "checks"):
                     bundle.getmember("hunl_escher/multi_range_" + module + ".py")
                 bundle.getmember("hunl_escher/multi_range_kernel.cpp")
+                if study == "continual":
+                    for module in ("cloud", "search", "analysis", "study", "checks"):
+                        bundle.getmember("hunl_escher/continual_" + module + ".py")
+                    bundle.getmember("hunl_escher/continual_kernel.cpp")
             elif study == "offline-preflop":
                 for module in ("preflop", "continuation", "rollouts", "preflop_cloud", "preflop_evaluate"):
                     bundle.getmember("hunl_escher/offline_" + module + ".py")
@@ -230,7 +239,7 @@ def verify_archive(path, study="screen"):
                 bundle.getmember("hunl_escher/range_dcfr_extension.py" if study == "extension"
                                  else "hunl_escher/sweep_slumbot_cloud.py")
             frozen = dict(followup.FROZEN)
-            if study == "multi-range":
+            if study in V2_STUDIES:
                 frozen.update(multi.V2_FILES)
             if study in ("slumbot-c4", followup.N4D_EXTENSION):
                 frozen.update(followup.N4D_SLUMBOT_FILES)
@@ -256,7 +265,7 @@ def submission_commands(directory, plan):
 
 def build_bundle(output=None, *, run_name=None, study="screen"):
     run_name = run_name or {"screen": DEFAULT_RUN_NAME, "v2": v2.RUN,
-                            "offline-preflop": offline.RUN, "multi-range": multi.RUN, **followup.RUNS}[study]
+                            "offline-preflop": offline.RUN, "multi-range": multi.RUN, "continual": continual.RUN, **followup.RUNS}[study]
     output = output or Path("outputs")/("cloud-"+run_name)
     plan = dict(fixed_contract(study), job_name=run_name, uri=base.DEFAULT_BUCKET+"/"+run_name,
                 source_sha256="0"*64)
@@ -307,7 +316,7 @@ def await_v2(plan, wait):
         if not wait:
             raise RuntimeError(f"v2 is {state}. Use --wait-for-v2 to wait locally before submission.")
         if state != previous:
-            print(f"v2 is {state}. Waiting locally before staging the multi-range job.", file=sys.stderr)
+            print(f"v2 is {state}. Waiting locally before staging this job.", file=sys.stderr)
             previous = state
         if time.monotonic() >= end:
             raise TimeoutError("Local v2 wait expired without staging the new job")
@@ -342,10 +351,10 @@ def resolve_v2():
 
 def submit_prepared(directory, *, wait_for_v2=False):
     plan = validate_prepared(directory)
-    is_multi = plan.get("study") == "multi-range"
-    if wait_for_v2 and not is_multi:
-        raise ValueError("--wait-for-v2 applies only to the multi-range study")
-    if is_multi:
+    requires_v2 = plan.get("study") in V2_STUDIES
+    if wait_for_v2 and not requires_v2:
+        raise ValueError("--wait-for-v2 applies only to multi-range and continual studies")
+    if requires_v2:
         await_v2(plan, wait_for_v2)
         if validate_prepared(directory) != plan:
             raise ValueError("Prepared bundle changed during the v2 wait")
@@ -369,10 +378,10 @@ def submit_prepared(directory, *, wait_for_v2=False):
             metadata = json.loads(result.stdout)
             if str(metadata["generation"]) != pin["generation"] or int(metadata["size"]) != pin["size"]:
                 raise ValueError("Pinned range/DCFR input changed before staging")
-    receipt = resolve_v2() if is_multi else None
+    receipt = resolve_v2() if requires_v2 else None
     for command in plan["commands"][:-1]:
         subprocess.run(command, check=True, timeout=300)
-    if is_multi:
+    if requires_v2:
         prefix = plan["uri"]+"/inputs/v2/"
         copy = ["gcloud", "storage", "cp", "--if-generation-match=0"]
         for name, pin in receipt.items():
@@ -385,9 +394,9 @@ def submit_prepared(directory, *, wait_for_v2=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--study", choices=("screen", "v2", "offline-preflop", "multi-range", *followup.RUNS))
+    parser.add_argument("--study", choices=("screen", "v2", "offline-preflop", *V2_STUDIES, *followup.RUNS))
     parser.add_argument("--wait-for-v2", action="store_true",
-                        help="Wait locally up to 50 hours for v2 before submitting multi-range")
+                        help="Wait locally up to 50 hours for v2 before submitting multi-range or continual")
     parser.add_argument("--run-name")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--submit-prepared", type=Path)

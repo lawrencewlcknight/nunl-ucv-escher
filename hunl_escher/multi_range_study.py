@@ -96,7 +96,7 @@ def commit(agent, view, table):
     agent.beliefs.commit_rows(view, rows, rows[HAND_INDEX[tuple(sorted(view.hole_cards))]])
 
 
-def prefix(game, history, board, agents, rival, hero, oracle):
+def prefix(game, history, board, agents, rival, hero, oracle, *, hero_count=2):
     """Reconstruct true early reach separately from the agents' internal beliefs."""
     state = game.new_initial_state()
     a, b = dummy(board)
@@ -110,7 +110,7 @@ def prefix(game, history, board, agents, rival, hero, oracle):
         table = blueprint_matrix(view, oracle)
         if view.actor != hero and rival in RIVALS[2:]:
             table = scripted(rival, view, table, HAND_ARRAY)
-        for agent in (agents[:2] if view.actor == hero else agents[2:]):
+        for agent in (agents[:hero_count] if view.actor == hero else agents[hero_count:]):
             commit(agent, view, table)
         action = native_from_code(c)
         reach[view.actor] *= table[:, view.native_actions.index(action)]
