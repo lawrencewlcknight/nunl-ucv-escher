@@ -103,6 +103,80 @@ def test_range_dcfr_worker_stages_model_before_private_play(runtime, monkeypatch
     assert "model.npz" in status["source_verification"]["range_dcfr_inputs"]
 
 
+@pytest.mark.parametrize("fresh, status", [(8000, "COMPLETE_WITH_DISCARDS"), (11, "INCOMPLETE_TIME_LIMIT")])
+def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fresh, status):
+    from hunl_escher import range_dcfr_followup as cfg
+    from hunl_escher import sweep_slumbot_analysis as analysis
+    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", cfg.N4D_EXTENSION)
+    uri = cfg.ROOT + cfg.RUNS[cfg.N4D_EXTENSION]
+
+    def cohort(study, count, result, discarded):
+        report = cloud.config.experiment_design("range_dcfr", range_study=study)
+        scores = [1 if i % 2 else -2 for i in range(count)]
+        gaps = [{"ordinal": 0}] if discarded else []
+        report.update(workers_stopped=True, status=result, fresh_hand_attempts=count+len(gaps),
+            unresolved_hands=gaps, discarded_hands=gaps, raw={"main": scores},
+            total_winnings_bb=sum(scores), completed_confirmation_hands=count, completed_pilot_hands=0,
+            source_manifest_sha256=cfg.benchmark_profile(368)["manifest_sha256"],
+            implementation_sha256=cfg.N4D_SLUMBOT_FILES, smoke=False)
+        hands = "".join(json.dumps(dict(event="hand_result", ordinal=i+len(gaps),
+            worker_id=i%4, session_hand_id=i//4+1, raw_bb=score))+"\n" for i, score in enumerate(scores))
+        return {"report.json": json.dumps(report).encode(), "hand_results.jsonl": hands.encode()}
+
+    original = cohort("slumbot", 4000, "COMPLETE", False)
+    for name, data in original.items():
+        monkeypatch.setitem(cfg.N4D_HISTORY[name], "size", len(data))
+        monkeypatch.setitem(cfg.N4D_HISTORY[name], "sha256", hashlib.sha256(data).hexdigest())
+
+    def storage(command, source, target):
+        assert command == "cp" and source == uri + "/inputs/history/" + target.name
+        target.write_bytes(original[target.name])
+
+    monkeypatch.setattr(cloud, "storage", storage)
+    monkeypatch.setattr(cfg, "download_inputs", lambda *args: None)
+    new = cohort(cfg.N4D_EXTENSION, fresh, status, True)
+
+    def benchmark(experiment, output, **kwargs):
+        assert kwargs["max_seconds"] == 36 * 3600
+        assert kwargs["hard_deadline_unix"] == 100000 - 3600 + 141300 - 900
+        assert cloud.config.experiment_design(kwargs["variant"])["total_hand_cap"] == 8000
+        output.mkdir()
+        for name, data in new.items():
+            (output/name).write_bytes(data)
+        return json.loads(new["report.json"])
+
+    install_benchmark(monkeypatch, benchmark)
+    with pytest.raises(ValueError, match="task cap"):
+        cloud.run_worker(runtime.workspace, "gs://test/source", uri, variant="range_dcfr", task_max_seconds=75600)
+    result = cloud.run_worker(runtime.workspace, "gs://test/source", uri, variant="range_dcfr", task_max_seconds=141300)
+    assert result["status"] == status
+    assert result["historical_source_verification"]["reference_run"] == cfg.RUNS["slumbot"]
+    pooled = result["cumulative_analysis"]
+    assert pooled["planned_hands"] == 12000 and pooled["completed_hands"] == fresh + 4000
+    assert pooled["attempts"] == fresh + 4001 and pooled["unresolved_attempts"] == 1
+    assert pooled["estimate"]["observations"] == [fresh + 4000] and not pooled["estimate"]["confirmatory"]
+    assert pooled["total_winnings_bb"] == -2000 + json.loads(new["report.json"])["total_winnings_bb"]
+    assert pooled["status"] == ("COMPLETE" if fresh == 8000 else "INCOMPLETE_EXTENSION")
+    directory = runtime.workspace / "results/benchmark"
+    assert (directory/"report.json").read_bytes() == new["report.json"]
+    assert (directory/"cumulative_report.json").is_file()
+    tampered = dict(json.loads(new["report.json"]), machine="c4-highcpu-48")
+    (directory/"report.json").write_text(json.dumps(tampered))
+    with pytest.raises(ValueError, match="machine"):
+        analysis.write_n4d_dcfr_report(directory, runtime.workspace / "history")
+
+
+def test_n4d_extension_checks_history_before_play(runtime, monkeypatch):
+    from hunl_escher import range_dcfr_followup as cfg
+    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", cfg.N4D_EXTENSION)
+    monkeypatch.setattr(cloud, "storage", lambda command, uri, path: path.write_bytes(b"changed"))
+    install_benchmark(monkeypatch, lambda *args, **kwargs: pytest.fail("No play on corrupt history"))
+    with pytest.raises(ValueError, match="checksum/size mismatch"):
+        cloud.run_worker(runtime.workspace, "gs://test/source", cfg.ROOT + cfg.RUNS[cfg.N4D_EXTENSION],
+                         variant="range_dcfr")
+    assert runtime.calls == [("variant", "range_dcfr")]
+
+
 def test_delayed_setup_reduces_allowance_and_keeps_publication_reserve(runtime, monkeypatch):
     monkeypatch.setenv("SWEEP_SLUMBOT_TASK_STARTED_UNIX", str(runtime.clock[0] - 2.9 * 3600))
     observed = []
@@ -269,7 +343,8 @@ def test_historical_hash_mismatch_cannot_reach_live_play(runtime, monkeypatch):
 
 
 def install_history_and_analysis(monkeypatch, callback):
-    def download(root, uri):
+    def download(root, uri, *, n4d_dcfr=False):
+        assert not n4d_dcfr
         root = Path(root)
         root.mkdir(parents=True)
         return root, dict(status="VERIFIED", fixture=True)

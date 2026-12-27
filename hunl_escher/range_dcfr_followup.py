@@ -10,21 +10,36 @@ from .full_root_cloud import policy_configurations
 
 REFERENCE = "hunl-p368-range-dcfr-search-20261222"
 ROOT = "gs://praxis-citron-391817-fhp-escher-results/hunl/"
+N4D_EXTENSION = "slumbot-n4d-8k"
 RUNS = {"extension": "hunl-p368-range-dcfr-extension-20261226",
         "slumbot": "hunl-p368-range-dcfr-slumbot-20261226",
-        "slumbot-c4": "hunl-p368-range-dcfr-slumbot-c4-20261226"}
+        "slumbot-c4": "hunl-p368-range-dcfr-slumbot-c4-20261226",
+        N4D_EXTENSION: "hunl-p368-range-dcfr-slumbot-n4d-8k-20261227"}
 ORIGINAL_PAIRS = 1200
 TARGET_PAIRS = 4000
 FRESH_PAIRS = TARGET_PAIRS - ORIGINAL_PAIRS
 SLUMBOT_HANDS = 4000
+N4D_FRESH_HANDS = 8000
 SLUMBOT_MACHINE = "n4d-custom-48-32768"
 SLUMBOT_MEMORY_MIB = 28672
 ACTION_SEED = 36826101
 SLUMBOT_PROFILES = {
-    "slumbot": dict(machine=SLUMBOT_MACHINE, memory_mib=SLUMBOT_MEMORY_MIB,
+    "slumbot": dict(machine=SLUMBOT_MACHINE, memory_mib=SLUMBOT_MEMORY_MIB, hands=SLUMBOT_HANDS,
                     physical_memory_gib=32, action_seed=ACTION_SEED),
-    "slumbot-c4": dict(machine="c4-highcpu-48", memory_mib=90000,
+    "slumbot-c4": dict(machine="c4-highcpu-48", memory_mib=90000, hands=SLUMBOT_HANDS,
                        physical_memory_gib=96, action_seed=36827201),
+}
+SLUMBOT_PROFILES[N4D_EXTENSION] = dict(SLUMBOT_PROFILES["slumbot"],
+                                       hands=N4D_FRESH_HANDS, action_seed=36827301)
+# Keep the original N4D match separate from both the C4 replication and
+# the Combined-vs-Slumbot cohorts. Only these two analytical objects are staged.
+N4D_HISTORY = {
+    "report.json": dict(uri=ROOT + RUNS["slumbot"] + "/benchmark/report.json",
+        generation="1798348360128964", size=423993,
+        sha256="6f0d215e38b94971721bd75e121d1b8b2a84c401b6d000cadc535011254f4a39"),
+    "hand_results.jsonl": dict(uri=ROOT + RUNS["slumbot"] + "/benchmark/hand_results.jsonl",
+        generation="1798348361246486", size=18068602,
+        sha256="46eef7ea267428c67d1b1441fc36787bd3c51fe7c3c528e1393d5d15eb9079d7"),
 }
 # Independent of the 26 shared solver and model pins below. These files are
 # from the actual N4D private match and include its interrupted-hand handling.
@@ -157,12 +172,16 @@ def design(study):
             policy_class="RangeDCFRPolicy", solver_class="DiscountedTurn",
             control="Slumbot", machine=profile["machine"], machine_vcpus=48, cpu_milli=48000,
             memory_mib=profile["memory_mib"], total_native_threads=48, session_count=4,
-            worker_seeds=list(range(first_seed, first_seed+4)), total_hand_cap=SLUMBOT_HANDS,
-            confirmation_hands=SLUMBOT_HANDS, decision_soft_limit_seconds=60,
+            worker_seeds=list(range(first_seed, first_seed+4)), total_hand_cap=profile["hands"],
+            confirmation_hands=profile["hands"], decision_soft_limit_seconds=60,
             decision_limit_seconds=75, request_timeout_seconds=180,
             max_concurrent_http_requests=1, minimum_request_interval_seconds=.5,
             historical_pooling=False, throughput_gate_enabled=False,
             interpretation="Independent private benchmark. The range model learned from Combined, not Slumbot.")
+        if study == N4D_EXTENSION:
+            result.update(historical_pooling=True, reference_slumbot_run=RUNS["slumbot"],
+                historical_hands=SLUMBOT_HANDS, cumulative_hands=SLUMBOT_HANDS + profile["hands"],
+                interpretation="Primary result on fresh N4D hands. Descriptive pooled result with the original N4D match only.")
     else:
         result.update(control="CombinedSearchPolicy", deal_seed=SEARCH_SEED+3,
             previous_pairs=ORIGINAL_PAIRS, first_pair_id=ORIGINAL_PAIRS,

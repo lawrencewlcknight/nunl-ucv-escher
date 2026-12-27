@@ -137,7 +137,7 @@ PY
 
 ## Frozen follow-up experiments
 
-All three jobs reuse the exact P368 checkpoint and the calibrated opponent model
+All follow-ups reuse the exact P368 checkpoint and the calibrated opponent model
 from `hunl-p368-range-dcfr-search-20261222`. The launcher stages the original
 object generations within Cloud Storage. The workers check their sizes and
 SHA-256 digests, the original quality checks and the 0.875 calibration weight
@@ -148,11 +148,12 @@ before play. The auxiliary model stays frozen. There are no pilot hands.
 | `extension` | 2,800 seat-swapped pairs (5,600 hands) | `c4-highcpu-24`, 48 GiB | 2 × 12 vCPUs | 56 hours |
 | `slumbot` | 4,000 settled private hands | `n4d-custom-48-32768`, 32 GiB | 4 × 12 vCPUs | 21 hours |
 | `slumbot-c4` | 4,000 settled private hands | `c4-highcpu-48`, 96 GiB | 4 × 12 vCPUs | 21 hours |
+| `slumbot-n4d-8k` | 8,000 additional settled private hands | `n4d-custom-48-32768`, 32 GiB | 4 × 12 vCPUs | 39 h 15 min |
 
 All run in `praxis-citron-391817`, `us-central1`. Submission verifies that
 the results bucket is regional `europe-west1`. Task caps cover setup, scoring
-and publication. Use one submission per job. The extension can run independently.
-The launcher refuses either private benchmark while another Slumbot
+and publication. Use one submission per job. The match against Combined can run independently.
+The launcher refuses a private benchmark while another Slumbot
 job is active in the project and region.
 
 ### Extend the match against Combined
@@ -172,7 +173,7 @@ The four anonymous sessions share one paced HTTP client. Each decision
 retains the original 60-second search allowance including finalisation,
 the P368 fallback and a separate 75-second watchdog. An isolated ambiguous
 response retires that session. The discarded hand receives no score. A fresh
-deal takes its place so the target remains 4,000 settled hands. The report
+deal takes its place so the target counts only settled hands. The report
 records every discarded attempt. The runner never resends an uncertain action.
 For example, three isolated discards require 4,003 attempts to score 4,000 hands.
 Rate limits, certificate errors, explicit API rejections and three consecutive
@@ -207,6 +208,28 @@ public preflight positions, completed sweeps, decision latencies, memory use,
 fallback frequency and discarded attempts. Different deals, dates and
 sessions limit how much of any difference can be attributed to hardware.
 
+### Extend the N4D Range/DCFR match to 12,000 hands
+
+The `slumbot-n4d-8k` study plays 8,000 fresh hands on the original N4D layout.
+Batch requests 28 GiB of the VM's 32 GiB. Four independent sessions use
+action seeds 36827301–36827304 with the original search seed of 20270104.
+The 60-second decision allowance, trained model, policy, search parameters,
+request pacing and handling of interrupted hands are unchanged.
+
+The original 4,000 hands took about 9.4 hours. At the same rate, allow
+approximately 19 hours plus queueing and setup. The task allows up to
+three hours for setup, 36 hours for play and 15 minutes for publication.
+The worker verifies the original N4D report and settled-hand journal by
+size and SHA-256 before requesting any hands.
+
+Use `benchmark/report.json` for the fresh result. After the workers stop,
+`benchmark/cumulative_report.json` reports both samples separately and
+recomputes bb/100 and a 95% Student interval across the settled N4D hands.
+The original sample informed the decision to extend, so the pooled estimate
+is descriptive. The C4 replication and all Combined runs remain separate.
+Check the actual counts, any discards and the completion status before
+interpreting either estimate.
+
 ### Prepare and submit
 
 Run only the preparation command for the desired study from the repository
@@ -216,6 +239,7 @@ root. Skip it if its bundle already exists.
 python3 -S tools/launch_range_dcfr_search.py --study extension
 python3 -S tools/launch_range_dcfr_search.py --study slumbot
 python3 -S tools/launch_range_dcfr_search.py --study slumbot-c4
+python3 -S tools/launch_range_dcfr_search.py --study slumbot-n4d-8k
 ```
 
 Submit only the desired prepared job. Each command starts a billable task.
@@ -224,6 +248,7 @@ Submit only the desired prepared job. Each command starts a billable task.
 python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hunl-p368-range-dcfr-extension-20261226
 python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hunl-p368-range-dcfr-slumbot-20261226
 python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hunl-p368-range-dcfr-slumbot-c4-20261226
+python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hunl-p368-range-dcfr-slumbot-n4d-8k-20261227
 ```
 
 The `download_files` list in each `launch.json` contains the analytical files.

@@ -1,4 +1,4 @@
-"""Audited descriptive pooling of the original Combined cohort and its extension."""
+"""Descriptive Slumbot pooling within each frozen agent's own cohorts."""
 from __future__ import annotations
 
 from collections import Counter
@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 
+from . import range_dcfr_followup as dcfr
 from . import sweep_slumbot_config as config
 from .evaluation_stats import estimate
 
@@ -63,6 +64,52 @@ def _descriptive(scores, complete):
     result.update(confirmatory=False, conclusion="descriptive_absolute_benchmark",
                   full_fixed_sample=complete)
     return result
+
+
+def write_n4d_dcfr_report(benchmark_directory, history):
+    """Reconcile the two N4D journals. The fresh report remains the primary result."""
+    directory, history = Path(benchmark_directory), Path(history)
+    for name, pin in dcfr.N4D_HISTORY.items():
+        if _sha(history / name) != pin["sha256"]:
+            raise ValueError("Historical N4D Range/DCFR checksum mismatch: " + name)
+    cohorts, pooled = [], []
+    for study, folder in (("slumbot", history), (dcfr.N4D_EXTENSION, directory)):
+        report = json.loads((folder / "report.json").read_text())
+        design = config.experiment_design("range_dcfr", range_study=study)
+        # The scorer expands the assignment description when opening its journal.
+        for key, expected in design.items():
+            if key != "assignment" and report.get(key) != expected:
+                raise ValueError("N4D Range/DCFR report mismatch: " + key)
+        if (report.get("workers_stopped") is not True or report.get("smoke") is not False
+                or report.get("source_manifest_sha256") != dcfr.benchmark_profile(368)["manifest_sha256"]
+                or any(report["implementation_sha256"].get(name) != digest
+                       for name, digest in dcfr.N4D_SLUMBOT_FILES.items())):
+            raise ValueError("Unverified N4D Range/DCFR benchmark")
+        target = design["total_hand_cap"]
+        scores = _scores(report, folder / "hand_results.jsonl", target)
+        complete = report["status"] in ("COMPLETE", "COMPLETE_WITH_DISCARDS") and len(scores) == target
+        if study == "slumbot" and not complete:
+            raise ValueError("Incomplete N4D Range/DCFR reference")
+        pooled.extend(scores)
+        cohorts.append(dict(name=dcfr.RUNS[study], status=report["status"], complete=complete,
+            planned_hands=target, completed_hands=len(scores), attempts=report["fresh_hand_attempts"],
+            total_winnings_bb=sum(scores), estimate=_descriptive(scores, complete),
+            machine=design["machine"], worker_seeds=design["worker_seeds"]))
+    attempts = sum(c["attempts"] for c in cohorts)
+    complete = all(c["complete"] for c in cohorts)
+    result = dict(status="COMPLETE" if complete else "INCOMPLETE_EXTENSION", variant="range_dcfr",
+        primary_result="Fresh N4D hands in report.json", historical_objects=dcfr.N4D_HISTORY,
+        historical_hands=cohorts[0]["completed_hands"], new_hands=cohorts[1]["completed_hands"],
+        planned_hands=sum(c["planned_hands"] for c in cohorts), completed_hands=len(pooled),
+        attempts=attempts, unresolved_attempts=attempts - len(pooled), cohorts=cohorts,
+        total_winnings_bb=sum(pooled), estimate=_descriptive(pooled, complete),
+        extension_report_sha256=_sha(directory / "report.json"),
+        extension_hands_sha256=_sha(directory / "hand_results.jsonl"),
+        discard_warning="Unsettled outcomes may bias returns." if attempts > len(pooled) else None,
+        incomplete_sample_warning=None if complete else "Incomplete N4D extension. Only settled hands are scored.",
+        confirmatory=False, opponent_version_verified=False, interval_unit="Individual settled hand",
+        interpretation="Descriptive N4D result. The first sample informed the extension. Slumbot may change between sessions.")
+    return _publish(directory, result)
 
 
 def write_cumulative_report(benchmark_directory, historical_report_path, historical_hands_path):
@@ -152,6 +199,10 @@ def write_cumulative_report(benchmark_directory, historical_report_path, histori
             prior_unresolved=config.PRIOR_ATTEMPTS - config.PRIOR_SETTLED,
             continuation_complete=new_complete, total_winnings_bb=sum(extension),
             estimate=_descriptive(extension, complete))
+    return _publish(directory, result)
+
+
+def _publish(directory, result):
     target = directory / "cumulative_report.json"
     temporary = target.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

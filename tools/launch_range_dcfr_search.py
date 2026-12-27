@@ -29,9 +29,12 @@ def fixed_contract(study="screen"):
             raise ValueError("Unset HUNL_COMBINED_EXTENSION before preparing range/DCFR Slumbot")
         design = (slumbot.config.experiment_design("range_dcfr", range_study=study)
                   if live else followup.design(study))
-        files = ([f for f in slumbot.DOWNLOAD_FILES if f not in
-                  ("historical_source_verification.json", "benchmark/cumulative_report.json")]
-                 if live else list(extension.ANALYTICS))
+        files = list(slumbot.DOWNLOAD_FILES if live else extension.ANALYTICS)
+        if live:
+            play_seconds, task_seconds = slumbot.config.time_limits("range_dcfr", range_study=study)
+            if study != followup.N4D_EXTENSION:
+                files.remove("historical_source_verification.json")
+                files.remove("benchmark/cumulative_report.json")
         plan.update(study=study, experiment=design["experiment"], runtime_revision=2 if live else 1,
             project=base.DEFAULT_PROJECT, region=base.DEFAULT_REGION,
             service_account=base.DEFAULT_SERVICE_ACCOUNT, output_bucket=archive.OUTPUT_BUCKET,
@@ -40,32 +43,48 @@ def fixed_contract(study="screen"):
             cpu_milli=48000 if live else 24000, memory_mib=design["memory_mib"] if live else 44000,
             physical_memory_gib=followup.SLUMBOT_PROFILES[study]["physical_memory_gib"] if live else 48,
             workers=design["workers"], native_threads_per_worker=12,
-            task_max_seconds=slumbot.TASK_MAX_SECONDS if live else extension.TASK_SECONDS,
+            task_max_seconds=task_seconds if live else extension.TASK_SECONDS,
             publication_interval_seconds=slumbot.PUBLICATION_INTERVAL if live else None,
             publication_frequency="periodic plus final" if live else "64 complete duplicate pairs plus final",
             task_budget_includes="Bootstrap, source and model checks, play, shutdown and publication",
             evaluation_design=design, configurations={arm: design["search_config"] for arm in
                 (("range_dcfr",) if live else ("range_dcfr", "combined"))},
             training=False, slumbot=live, pilot_hands=0, automatic_launch=False,
-            total_hands=followup.SLUMBOT_HANDS if live else design["fresh_hands"],
+            total_hands=design["total_hand_cap"] if live else design["fresh_hands"],
             download_files=files, reference_inputs=followup.pins(study))
         if live:
-            if design.get("budget_unit") != "settled_hands" or design["total_hand_cap"] != plan["total_hands"]:
-                raise ValueError("Range/DCFR Slumbot must target 4,000 settled hands")
+            if (design.get("budget_unit") != "settled_hands"
+                    or design["confirmation_hands"] != plan["total_hands"]):
+                raise ValueError("Range/DCFR Slumbot must target the specified settled hands")
             plan.update(hand_assignment=design["assignment"], budget_unit=design["budget_unit"],
-                        benchmark_max_seconds=slumbot.config.BENCHMARK_SECONDS,
+                        benchmark_max_seconds=play_seconds,
                         setup_max_seconds=slumbot.SETUP_MAX_SECONDS, private_slumbot_session=True)
-            if study == "slumbot-c4":
-                # Pin all playing and scoring settings to the archived N4D launch.json.
-                comparable = {k: v for k, v in design.items() if k not in
+            if study in ("slumbot-c4", followup.N4D_EXTENSION):
+                # Check the archived N4D contract, then allow only study-specific changes.
+                original = slumbot.config.experiment_design("range_dcfr", range_study="slumbot")
+                comparable = {k: v for k, v in original.items() if k not in
                               ("machine", "memory_mib", "experiment", "worker_seeds")}
                 digest = hashlib.sha256(json.dumps(comparable, sort_keys=True,
                                                     separators=(",", ":")).encode()).hexdigest()
-                if digest != "84be12acac76df849aa054f966e9859d0dcd38f073fe98b0a602d9273c9c72c4":
-                    raise ValueError("Range/DCFR C4 settings differ from the N4D benchmark")
+                allowed = {"experiment", "worker_seeds"}
+                if study == "slumbot-c4":
+                    allowed.update(("machine", "memory_mib"))
+                else:
+                    allowed.update(("confirmation_hands", "total_hand_cap", "historical_pooling",
+                                    "historical_hands", "cumulative_hands", "reference_slumbot_run", "interpretation"))
+                if (digest != "84be12acac76df849aa054f966e9859d0dcd38f073fe98b0a602d9273c9c72c4"
+                        or any(original.get(k) != design.get(k) for k in (original.keys() | design.keys()) - allowed)
+                        or set(original["worker_seeds"]).intersection(design["worker_seeds"])):
+                    raise ValueError("Range/DCFR settings differ from the N4D benchmark or reuse seeds")
                 plan.update(hardware_reference=followup.RUNS["slumbot"],
-                            reference_archive_sha256="37b8d13ebbfbc25b868a73d8a64ea371a2c47713dcf957b69df566de768c3476",
-                            comparison="Independent 4000-hand C4 sample versus the N4D Range/DCFR sample")
+                            reference_archive_sha256="37b8d13ebbfbc25b868a73d8a64ea371a2c47713dcf957b69df566de768c3476")
+                if study == followup.N4D_EXTENSION:
+                    plan.update(historical_objects=followup.N4D_HISTORY,
+                                cumulative_hands=design["cumulative_hands"],
+                                publication_reserve_seconds=slumbot.PUBLICATION_RESERVE_SECONDS,
+                                comparison=design["interpretation"])
+                else:
+                    plan["comparison"] = "Independent 4000-hand C4 sample versus the N4D Range/DCFR sample"
         else:
             plan.update(cumulative_hands=design["cumulative_hands"], fresh_groups=design["fresh_pairs"])
         return plan
@@ -121,7 +140,7 @@ def make_job(plan):
     worker = ["python", "-m", "hunl_escher." + module, "--workspace", "/workspace/range-dcfr",
               "--source-uri", plan["source_uri"], "--output-uri", plan["uri"]]
     if plan["slumbot"]:
-        if study == "slumbot-c4":
+        if study != "slumbot":
             worker = ["env", "HUNL_RANGE_DCFR_SLUMBOT=" + study, *worker]
         worker.extend(["--variant", "range_dcfr", "--workers", str(plan["workers"]),
                        "--threads", str(plan["native_threads_per_worker"]),
@@ -151,7 +170,7 @@ def verify_archive(path, study="screen"):
             bundle.getmember("hunl_escher/range_dcfr_extension.py" if study == "extension"
                              else "hunl_escher/sweep_slumbot_cloud.py")
             frozen = dict(followup.FROZEN)
-            if study == "slumbot-c4":
+            if study in ("slumbot-c4", followup.N4D_EXTENSION):
                 frozen.update(followup.N4D_SLUMBOT_FILES)
             for name, digest in frozen.items():
                 if hashlib.sha256(bundle.extractfile("hunl_escher/" + name).read()).hexdigest() != digest:
@@ -167,7 +186,10 @@ def submission_commands(directory, plan):
     sources = [["gcloud", "storage", "cp", "--if-generation-match=0",
                 pin["uri"] + "#" + pin["generation"], plan["uri"] + "/inputs/range-dcfr/" + name]
                for name, pin in followup.pins(study).items()]
-    return commands[:-1] + sources + commands[-1:]
+    history = [["gcloud", "storage", "cp", "--if-generation-match=0",
+                pin["uri"] + "#" + pin["generation"], plan["uri"] + "/inputs/history/" + name]
+               for name, pin in plan.get("historical_objects", {}).items()]
+    return commands[:-1] + sources + history + commands[-1:]
 
 
 def build_bundle(output=None, *, run_name=None, study="screen"):
@@ -223,7 +245,7 @@ def submit_prepared(directory):
             raise ValueError("Slumbot job still active: " + name)
     base.verify_empty_prefix(plan)
     if "study" in plan:
-        for pin in followup.pins(plan["study"]).values():
+        for pin in (*plan["reference_inputs"].values(), *plan.get("historical_objects", {}).values()):
             result = subprocess.run(["gcloud", "storage", "objects", "describe",
                 pin["uri"] + "#" + pin["generation"], "--format=json"],
                 check=True, capture_output=True, text=True, timeout=120)

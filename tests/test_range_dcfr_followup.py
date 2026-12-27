@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import launch_range_dcfr_search as launch
 
 
-@pytest.mark.parametrize("study", ["extension", "slumbot", "slumbot-c4"])
+@pytest.mark.parametrize("study", list(cfg.RUNS))
 def test_bundles_are_independent_cost_bounded_and_pinned(tmp_path, study):
     out = tmp_path / study
     script = Path(launch.__file__)
@@ -61,8 +61,12 @@ def test_bundles_are_independent_cost_bounded_and_pinned(tmp_path, study):
         assert "hunl_escher.sweep_slumbot_cloud" in shell and "--variant range_dcfr" in shell
         assert "SWEEP_SETUP_REMAINING" in shell and "SWEEP_SLUMBOT_WORKER_PID" in shell
         assert "gcloud storage cp /workspace/batch-run.log" not in shell
-        assert "--workers 4 --threads 12 --task-max-seconds 75600" in shell
-        assert plan["total_hands"] == 4000
+        extending = study == cfg.N4D_EXTENSION
+        task = 141300 if extending else 75600
+        assert f"--workers 4 --threads 12 --task-max-seconds {task}" in shell
+        assert f"--kill-after=15s {task-15}s /bin/bash" in shell
+        assert plan["task_max_seconds"] == task and plan["benchmark_max_seconds"] == (129600 if extending else 64800)
+        assert plan["total_hands"] == (8000 if extending else 4000)
         assert plan["budget_unit"] == plan["evaluation_design"]["budget_unit"] == "settled_hands"
         assert plan["evaluation_design"]["total_hand_cap"] == plan["total_hands"]
         assert plan["evaluation_design"]["provider_failure_limit"] == 3
@@ -70,18 +74,32 @@ def test_bundles_are_independent_cost_bounded_and_pinned(tmp_path, study):
             launch.validate_plan(dict(plan, budget_unit="attempts"))
         assert plan["private_slumbot_session"]
         assert "main.jsonl" not in plan["reference_inputs"]
-        if study == "slumbot-c4":
-            assert plan["machine"] == "c4-highcpu-48" and plan["physical_memory_gib"] == 96
-            assert plan["memory_mib"] == 90000
-            assert spec["computeResource"] == dict(cpuMilli=48000, memoryMib=90000)
-            job = json.loads((out / "job.json").read_text())
-            assert job["allocationPolicy"]["instances"][0]["policy"]["machineType"] == "c4-highcpu-48"
+        machine, memory, physical = (("c4-highcpu-48", 90000, 96) if study == "slumbot-c4"
+                                     else ("n4d-custom-48-32768", 28672, 32))
+        assert plan["machine"] == machine and plan["physical_memory_gib"] == physical
+        assert plan["memory_mib"] == memory
+        assert spec["computeResource"] == dict(cpuMilli=48000, memoryMib=memory)
+        job = json.loads((out / "job.json").read_text())
+        assert job["allocationPolicy"]["instances"][0]["policy"]["machineType"] == machine
+        if study != "slumbot":
             assert plan["hardware_reference"] == cfg.RUNS["slumbot"]
-            assert "env HUNL_RANGE_DCFR_SLUMBOT=slumbot-c4 python -m" in shell
+            assert f"env HUNL_RANGE_DCFR_SLUMBOT={study} python -m" in shell
             o = sweep.experiment_design("range_dcfr")
             new = plan["evaluation_design"]
-            assert {k for k in o.keys() | new.keys() if o.get(k) != new.get(k)} == {
-                "machine", "memory_mib", "experiment", "worker_seeds"}
+            changed = {k for k in o.keys() | new.keys() if o.get(k) != new.get(k)}
+            if extending:
+                assert changed == {"experiment", "worker_seeds", "confirmation_hands", "total_hand_cap",
+                                   "historical_pooling", "historical_hands", "cumulative_hands",
+                                   "reference_slumbot_run", "interpretation"}
+                assert plan["cumulative_hands"] == 12000 and new["historical_hands"] == 4000
+                assert "benchmark/cumulative_report.json" in plan["download_files"]
+                assert set(new["worker_seeds"]).isdisjoint(cfg.design("slumbot-c4")["worker_seeds"])
+                for name, pin in cfg.N4D_HISTORY.items():
+                    assert pin["uri"] == cfg.ROOT + cfg.RUNS["slumbot"] + "/benchmark/" + name
+                    assert ["gcloud", "storage", "cp", "--if-generation-match=0",
+                            pin["uri"] + "#" + pin["generation"], plan["uri"] + "/inputs/history/" + name] in plan["commands"]
+            else:
+                assert changed == {"machine", "memory_mib", "experiment", "worker_seeds"}
             assert set(o["worker_seeds"]).isdisjoint(new["worker_seeds"])
             runtime = tmp_path / "runtime"
             with tarfile.open(out / "source.tar.gz") as archive:
@@ -99,7 +117,7 @@ print(json.dumps(design))
 """], cwd=runtime, env=dict(os.environ, HUNL_RANGE_DCFR_SLUMBOT=study))
             assert json.loads(worker) == new
             with pytest.raises(ValueError):
-                launch.validate_plan(dict(plan, memory_mib=28672))
+                launch.validate_plan(dict(plan, memory_mib=memory+1))
             with pytest.raises(ValueError):
                 launch.validate_plan(dict(plan, uri=cfg.ROOT + cfg.RUNS["slumbot"]))
         else:
@@ -179,7 +197,7 @@ def test_slumbot_gate_requires_the_discounted_solver_for_all_workers():
     assert not passed()
 
 
-@pytest.mark.parametrize("study", ["slumbot", "slumbot-c4"])
+@pytest.mark.parametrize("study", list(cfg.SLUMBOT_PROFILES))
 def test_submission_refuses_overlapping_private_matches(tmp_path,monkeypatch,study):
     out = tmp_path / "slumbot"
     launch.build_bundle(out,study=study)

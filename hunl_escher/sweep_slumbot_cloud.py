@@ -54,7 +54,7 @@ storage = base.storage
 download_policy = base.download_policy
 
 
-def download_history(root, output_uri):
+def download_history(root, output_uri, *, n4d_dcfr=False):
     """Read only the staged, checksum-pinned analytical historical inputs.
 
     The launcher stages generation-pinned originals. The worker independently
@@ -65,20 +65,27 @@ def download_history(root, output_uri):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=False)
     verified = {}
-    for name, expected in config.HISTORICAL_FILES.items():
+    if n4d_dcfr:
+        reference_run = config.dcfr.RUNS["slumbot"]
+        pins = config.dcfr.N4D_HISTORY
+    else:
+        reference_run = config.FIRST_EXTENSION if config.C4_RETURN else config.REFERENCE_RUN
+        pins = {name: dict(sha256=digest, size=config.HISTORICAL_SIZES[name],
+                           uri=config.HISTORY_SOURCES[name], generation=config.HISTORICAL_GENERATIONS[name])
+                for name, digest in config.HISTORICAL_FILES.items()}
+    for name, pin in pins.items():
         path = root / name
         staged_uri = output_uri.rstrip("/") + "/inputs/history/" + name
         storage("cp", staged_uri, path)
         size = path.stat().st_size
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
-        if actual != expected or size != config.HISTORICAL_SIZES[name]:
+        if actual != pin["sha256"] or size != pin["size"]:
             raise ValueError("Historical analytical input checksum/size mismatch: " + name)
         if config.RESUME_16K and name.removesuffix("report.json") in config.INTERRUPTED:
             config.validate_interrupted_report(json.loads(path.read_text()), name.removesuffix("report.json"))
         verified[name] = dict(sha256=actual, size=size, staged_uri=staged_uri,
-            source_uri=config.HISTORY_SOURCES[name],
-            source_generation=config.HISTORICAL_GENERATIONS[name])
-    return root, dict(status="VERIFIED", reference_run=config.FIRST_EXTENSION if config.C4_RETURN else config.REFERENCE_RUN,
+            source_uri=pin["uri"], source_generation=pin["generation"])
+    return root, dict(status="VERIFIED", reference_run=reference_run,
         files=verified, verified_unix=time.time(),
         scope="Historical analytical inputs only; immutable source bytes preserved")
 
@@ -207,17 +214,22 @@ def publication(workspace, output_uri, *, variant="combined", interval=PUBLICATI
 
 
 def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers=config.WORKERS,
-               threads=config.SOLVER_THREADS, task_max_seconds=TASK_MAX_SECONDS):
+               threads=config.SOLVER_THREADS, task_max_seconds=None):
     variant = config.validate_variant(variant)
+    benchmark_seconds, task_limit = config.time_limits(variant)
+    if task_max_seconds is None:
+        task_max_seconds = task_limit
     if (workers != config.WORKERS or threads != config.SOLVER_THREADS
-            or task_max_seconds != TASK_MAX_SECONDS):
+            or task_max_seconds != task_limit):
         raise ValueError("Pinned sweep Slumbot requires four workers, 12 native threads and the configured task cap")
     source_uri, output_uri = source_uri.rstrip("/"), output_uri.rstrip("/")
     validate_destination(source_uri, output_uri)
     design = config.experiment_design(variant)
+    n4d_dcfr = False
     if variant == "range_dcfr":
         from . import range_dcfr_followup as dcfr
         study = config.dcfr_study()
+        n4d_dcfr = study == dcfr.N4D_EXTENSION
         if output_uri != dcfr.ROOT + dcfr.RUNS[study]:
             raise ValueError("Only the dedicated range/DCFR Slumbot destination is allowed")
     started = float(os.environ.get("SWEEP_SLUMBOT_TASK_STARTED_UNIX", time.time()))
@@ -227,7 +239,7 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
     setup_deadline = started + SETUP_MAX_SECONDS
     with publication(workspace, output_uri, variant=variant) as (output, status, stage):
         status.update(task_started_unix=started, task_max_seconds=task_max_seconds,
-            benchmark_max_seconds=config.BENCHMARK_SECONDS,
+            benchmark_max_seconds=benchmark_seconds,
             setup_max_seconds=SETUP_MAX_SECONDS, setup_deadline_unix=setup_deadline,
             publication_reserve_seconds=PUBLICATION_RESERVE_SECONDS,
             machine=design["machine"], machine_vcpus=config.MACHINE_VCPUS,
@@ -250,9 +262,9 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
         provenance = config.verify_tested_sources(variant)
         write_json(output / "tested_source_verification.json", provenance)
         historical = None
-        if variant == "combined":
+        if variant == "combined" or n4d_dcfr:
             historical, history_verification = download_history(
-                Path(workspace) / "history", output_uri)
+                Path(workspace) / "history", output_uri, n4d_dcfr=n4d_dcfr)
             write_json(output / "historical_source_verification.json", history_verification)
             status["historical_source_verification"] = history_verification
             if expired():
@@ -272,7 +284,7 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
         torch.set_num_threads(1)
         if expired():
             return status
-        remaining = min(config.BENCHMARK_SECONDS, deadline - time.time())
+        remaining = min(benchmark_seconds, deadline - time.time())
         status["benchmark_entered"] = True
         stage("BENCHMARK")
         # Offline qualification precedes anonymous sessions. The runner enforces
@@ -286,9 +298,12 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
             report.update(benchmark_status=report["status"], status="FAILED_WORKER_STOP",
                 reason="Search process shutdown was not verified.")
             write_json(output / "benchmark/report.json", report)
-        if variant == "combined" and report.get("workers_stopped") is True:
+        if historical is not None and report.get("workers_stopped") is True:
             try:
-                if config.C4_RETURN:
+                if n4d_dcfr:
+                    from .sweep_slumbot_analysis import write_n4d_dcfr_report
+                    cumulative = write_n4d_dcfr_report(output / "benchmark", historical)
+                elif config.C4_RETURN:
                     cumulative = config.c4.compare(output / "benchmark", historical)
                 else:
                     from .sweep_slumbot_analysis import write_cumulative_report
@@ -334,7 +349,7 @@ def main(argv=None):
     parser.add_argument("--output-uri", required=True)
     parser.add_argument("--workers", type=int, default=config.WORKERS)
     parser.add_argument("--threads", type=int, default=config.SOLVER_THREADS)
-    parser.add_argument("--task-max-seconds", type=int, default=TASK_MAX_SECONDS)
+    parser.add_argument("--task-max-seconds", type=int)
     args = vars(parser.parse_args(argv))
 
     def hard_stop(signum, frame):

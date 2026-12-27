@@ -206,7 +206,7 @@ def benchmark_script(plan, worker, *, upload_log=True):
         'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"\n'
         'export SWEEP_SLUMBOT_TASK_STARTED_UNIX="$(date +%s)"\n'
         "umask 077\n"
-        f"timeout --signal=TERM --kill-after=15s {cloud.TASK_MAX_SECONDS - 15}s /bin/bash -s <<'HUNL_SWEEP_SLUMBOT_RUNTIME'\n"
+        f"timeout --signal=TERM --kill-after=15s {plan['task_max_seconds'] - 15}s /bin/bash -s <<'HUNL_SWEEP_SLUMBOT_RUNTIME'\n"
         + runtime + "HUNL_SWEEP_SLUMBOT_RUNTIME\n")
     return script
 

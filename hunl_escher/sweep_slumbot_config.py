@@ -172,6 +172,14 @@ def dcfr_study():
     return study
 
 
+def time_limits(variant, *, range_study=None):
+    """Scoring and task limits shared by the launcher and the cloud worker."""
+    if variant == "range_dcfr" and (range_study or dcfr_study()) == dcfr.N4D_EXTENSION:
+        play = 36 * 3600
+        return play, SETUP_MAX_SECONDS + play + PUBLICATION_RESERVE_SECONDS
+    return BENCHMARK_SECONDS, TASK_MAX_SECONDS
+
+
 def action_seed(variant="combined"):
     variant = validate_variant(variant)
     if variant == "range_dcfr":
