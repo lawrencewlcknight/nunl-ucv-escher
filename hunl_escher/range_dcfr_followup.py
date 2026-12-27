@@ -127,6 +127,11 @@ def download_inputs(study, output_uri, directory):
         path = directory / name
         storage("cp", output_uri + "/inputs/range-dcfr/" + name, path)
         validate_file(path)
+    return verify_reference(directory)
+
+
+def verify_reference(directory):
+    validate_file(directory / "report.json")
     report = json.loads((directory / "report.json").read_text())
     if (report["status"] != "COMPLETE" or report["workers_stopped"] is not True
             or report["completed_pairs"] != ORIGINAL_PAIRS

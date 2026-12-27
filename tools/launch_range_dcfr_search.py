@@ -15,6 +15,7 @@ from launch_sweep_slumbot import benchmark_script
 from hunl_escher import range_dcfr_cloud as cloud
 from hunl_escher import range_dcfr_extension as extension
 from hunl_escher import range_dcfr_followup as followup
+from hunl_escher import range_v2_cloud as v2
 from hunl_escher import sweep_slumbot_cloud as slumbot
 
 DEFAULT_RUN_NAME = "hunl-p368-range-dcfr-search-20261222"
@@ -22,6 +23,20 @@ DEFAULT_OUTPUT = Path("outputs") / ("cloud-" + DEFAULT_RUN_NAME)
 
 
 def fixed_contract(study="screen"):
+    if study == "v2":
+        plan = fixed_contract("screen")
+        design = v2.design()
+        settings = plan["configurations"]["range_dcfr"]
+        plan.update(study=study, experiment=design["experiment"], runtime_revision=2,
+            bucket_location_type="region", bucket_location_verified_at_submission=True,
+            task_max_seconds=v2.TASK_SECONDS, evaluation_design=design,
+            configurations={name: dict(settings) for name in ("general", "v1")},
+            publication_frequency="100 teacher deals, 500 archived hands or 32 duplicate pairs",
+            task_budget_includes="Setup, teacher play, fitting, offline calibration, paired play and publication",
+            training="General range model and private calibration only", pilot_hands=0,
+            total_hands=design["hands"], fresh_groups=design["paired_deals"],
+            download_files=list(v2.ANALYTICS), reference_inputs=v2.pins())
+        return plan
     plan = base.fixed_contract()
     if study != "screen":
         live = study in followup.SLUMBOT_PROFILES
@@ -110,8 +125,8 @@ def validate_plan(plan):
         raise ValueError("Prepared range/DCFR contract changed")
     base.validate_plan(archive.original_plan(plan))
     if study != "screen":
-        if (plan["job_name"] != followup.RUNS[study]
-                or plan["uri"] != followup.ROOT + followup.RUNS[study]):
+        expected = v2.RUN if study == "v2" else followup.RUNS[study]
+        if plan["job_name"] != expected or plan["uri"] != followup.ROOT + expected:
             raise ValueError("Use the dedicated range/DCFR follow-up job name and destination")
         return
     if (plan['uri'] != base.DEFAULT_BUCKET + "/" + plan["job_name"]
@@ -136,7 +151,8 @@ def make_job(plan):
     validate_plan(plan)
     study = plan.get("study", "screen")
     module = ("sweep_slumbot_cloud" if plan["slumbot"] else
-              {"screen": "range_dcfr_cloud", "extension": "range_dcfr_extension"}[study])
+              {"screen": "range_dcfr_cloud", "extension": "range_dcfr_extension",
+               "v2": "range_v2_cloud"}[study])
     worker = ["python", "-m", "hunl_escher." + module, "--workspace", "/workspace/range-dcfr",
               "--source-uri", plan["source_uri"], "--output-uri", plan["uri"]]
     if plan["slumbot"]:
@@ -167,8 +183,12 @@ def verify_archive(path, study="screen"):
             raise ValueError("Missing native DCFR implementation")
         if study != "screen":
             bundle.getmember("hunl_escher/range_dcfr_followup.py")
-            bundle.getmember("hunl_escher/range_dcfr_extension.py" if study == "extension"
-                             else "hunl_escher/sweep_slumbot_cloud.py")
+            if study == "v2":
+                for module in ("cloud", "model", "study", "private"):
+                    bundle.getmember("hunl_escher/range_v2_" + module + ".py")
+            else:
+                bundle.getmember("hunl_escher/range_dcfr_extension.py" if study == "extension"
+                                 else "hunl_escher/sweep_slumbot_cloud.py")
             frozen = dict(followup.FROZEN)
             if study in ("slumbot-c4", followup.N4D_EXTENSION):
                 frozen.update(followup.N4D_SLUMBOT_FILES)
@@ -185,7 +205,7 @@ def submission_commands(directory, plan):
     # Copy exact historical generations server-side. No weights are downloaded locally.
     sources = [["gcloud", "storage", "cp", "--if-generation-match=0",
                 pin["uri"] + "#" + pin["generation"], plan["uri"] + "/inputs/range-dcfr/" + name]
-               for name, pin in followup.pins(study).items()]
+               for name, pin in plan["reference_inputs"].items()]
     history = [["gcloud", "storage", "cp", "--if-generation-match=0",
                 pin["uri"] + "#" + pin["generation"], plan["uri"] + "/inputs/history/" + name]
                for name, pin in plan.get("historical_objects", {}).items()]
@@ -193,6 +213,8 @@ def submission_commands(directory, plan):
 
 
 def build_bundle(output=None, *, run_name=None, study="screen"):
+    if study == "v2":
+        run_name = run_name or v2.RUN
     run_name = run_name or (DEFAULT_RUN_NAME if study == "screen" else followup.RUNS[study])
     output = output or Path("outputs")/("cloud-"+run_name)
     plan = dict(fixed_contract(study), job_name=run_name, uri=base.DEFAULT_BUCKET+"/"+run_name,
@@ -259,7 +281,7 @@ def submit_prepared(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--study", choices=("screen", *followup.RUNS))
+    parser.add_argument("--study", choices=("screen", "v2", *followup.RUNS))
     parser.add_argument("--run-name")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--submit-prepared", type=Path)

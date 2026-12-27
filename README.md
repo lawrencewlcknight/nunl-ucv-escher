@@ -16,6 +16,10 @@ The [P368 range and DCFR experiment](docs/p368_range_dcfr_search.md) tests
 search-informed opponent ranges and discounted turn solving against Combined.
 Two validation stages precede 1,200 duplicate pairs on a single 24-vCPU VM.
 
+The [Range/DCFR v2 study](docs/p368_range_dcfr_v2.md) tests opponent ranges
+inferred across all four streets against frozen Range/DCFR v1. A separate
+offline analysis fits a private Slumbot calibration using historical actions.
+
 The [P368 depth-limited search comparison](docs/p368_search_comparison.md) wraps
 the frozen P368 policy with Modicum-style multi-valued continuation search. It
 includes private-information tests, paired head-to-head evaluation and a bounded

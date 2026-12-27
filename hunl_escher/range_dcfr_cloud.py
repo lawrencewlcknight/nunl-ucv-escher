@@ -69,7 +69,7 @@ def _worker(pipe, cpus, checkpoint, stage, assets, deadline):
         pipe.close()
 
 
-def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, first_id=0):
+def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, first_id=0, worker=None):
     from .combined_affinity import allocate_cpu_sets
     from .sweep_weight_evaluate import _stop
     context = mp.get_context("spawn")
@@ -82,7 +82,7 @@ def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, fir
     try:
         for cpus in allocate_cpu_sets(2, 12):
             parent, child = context.Pipe()
-            process = context.Process(target=_worker, args=(child, cpus, checkpoint, stage, assets, deadline))
+            process = context.Process(target=worker or _worker, args=(child, cpus, checkpoint, stage, assets, deadline))
             process.start()
             processes.append(process)
             child.close()
