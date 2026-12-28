@@ -78,7 +78,7 @@ variation are descriptive. No extension launches automatically.
 
 ## Run on Google Batch
 
-The launcher requires a successful `hunl-p368-range-dcfr-v2-20261227` run,
+The recovery launcher requires a successful `hunl-p368-range-dcfr-v2-20261227-r2` run,
 its pinned launch plan, all 4,800 teacher deals and 1,200 comparison pairs,
 completed validation and a general model with nonzero calibrated support.
 It does not select by the v2 match result. It stages the exact object
@@ -87,25 +87,9 @@ and checks file digests and calibration again on the VM. Preflight checks
 compare the estimator with direct enumeration, exercise cancellation,
 verify equal-range solver equivalence and test the loaded checkpoint.
 
-From the repository root, prepare only if a local bundle is absent.
-The preparation command creates a directory and refuses to overwrite it.
-
-~~~bash
-python3 -S tools/launch_range_dcfr_search.py --study multi-range
-~~~
-
-Submit the prepared bundle once.
-
-~~~bash
-python3 -S tools/launch_range_dcfr_search.py \
-  --submit-prepared outputs/cloud-hunl-p368-multi-range-dcfr-20261227 \
-  --wait-for-v2
-~~~
-
-The optional wait polls locally every five minutes for up to 50 hours.
-Keep the terminal and network available. No new VM is provisioned while
-waiting. Without the flag, the command exits immediately if v2 is active.
-An unsuccessful dependency or incomplete model record blocks submission.
+Use the [v2 recovery launcher](p368_range_dcfr_v2.md#recovery-and-dependent-studies)
+to submit the recovery and both dependent studies. The original local
+multi-range bundle still points to the failed parent.
 
 One standard-provisioning `c4-highcpu-24` in `us-central1` runs two 12-thread
 evaluation workers. The early reach survey uses 24 single-thread workers.

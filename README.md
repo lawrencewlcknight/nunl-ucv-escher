@@ -19,6 +19,9 @@ Two validation stages precede 1,200 duplicate pairs on a single 24-vCPU VM.
 The [Range/DCFR v2 study](docs/p368_range_dcfr_v2.md) tests opponent ranges
 inferred across all four streets against frozen Range/DCFR v1. A separate
 offline analysis fits a private Slumbot calibration using historical actions.
+The [v2 recovery launcher](docs/p368_range_dcfr_v2.md#recovery-and-dependent-studies)
+reuses the saved models and completed pairs, then submits the two studies below
+once the recovered evaluation has passed verification.
 
 The [multi-range DCFR experiment](docs/p368_multi_range_dcfr.md) tests whether
 hedging against several plausible opponent ranges improves general v2. It

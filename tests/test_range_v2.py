@@ -173,6 +173,43 @@ class Passive:
         return {i: float(i == 1) for i, legal in enumerate(view.legal_mask) if legal}
 
 
+def test_neural_audit_after_live_cache_closed(model, monkeypatch):
+    """Exercise the v5 board cache that a Python-only test policy bypasses."""
+    from hunl_escher.features import HUNLFeatureEncoder, StructuredHUNLMLP
+    from hunl_escher.persistent_range_search import PersistentRangeSearch
+    bp = Passive()
+    bp._torch = torch
+    bp.feature_encoder = HUNLFeatureEncoder()
+    bp.model = StructuredHUNLMLP(bp.feature_encoder.policy_layout, (16, 16), 7, branch_width=8).eval()
+    # Force check/call so early folds cannot skip the failing neural path.
+    bp.model.output.register_forward_hook(
+        lambda module, inputs, logits: logits + logits.new_tensor([0., 40., 0., 0., 0., 0., 0.]))
+    seen = set()
+    original = PersistentRangeSearch._factored_blueprint
+    def observe(oracle, view, indices):
+        result = original(oracle, view, indices)
+        if result is not None:
+            seen.add(view.street)
+        return result
+    monkeypatch.setattr(PersistentRangeSearch, "_factored_blueprint", observe)
+    config = replace(study.CONFIG, max_decision_seconds=.6, solver_threads=2)
+    run_audit = study.range_audit
+    def check(candidate, control):
+        assert not candidate.shared_cache
+        candidate.oracle.deadline = 0
+        seen.clear()
+        result = list(run_audit(candidate, control))
+        assert not candidate.shared_cache
+        for item in result:
+            if item["street"] >= 2:
+                assert item["street"] in seen
+        return result
+    monkeypatch.setattr(study, "range_audit", check)
+    row = study.match(state().get_game(), bp, model, 8, time.monotonic()+60, config)
+    assert row["complete"] and any(a["street"] >= 2 for a in row["range_audit"])
+    json.dumps(row, allow_nan=False)
+
+
 def test_paired_play_and_post_hand_audit(model):
     config = replace(study.CONFIG, max_decision_seconds=.6, solver_threads=2)
     row = study.match(state().get_game(), Passive(), model, 1, time.monotonic()+40, config)

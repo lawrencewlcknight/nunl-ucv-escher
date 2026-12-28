@@ -98,7 +98,7 @@ It requests 44,000 MiB, runs two twelve-thread evaluation workers and uses
 Allow an estimated 9–13 hours after startup. The 16-hour hard limit includes
 setup and 15 minutes reserved for publication. There are no retries or pilots.
 
-The launcher requires successful completion of `hunl-p368-range-dcfr-v2-20261227`.
+The recovery launcher requires successful completion of `hunl-p368-range-dcfr-v2-20261227-r2`.
 It checks the pinned plan, teacher and paired sample counts, held-out metrics,
 calibration and general model manifest without selecting by the v2 match score.
 It checks the regional `europe-west1` bucket before staging exact object
@@ -106,23 +106,9 @@ generations. Model files stay in cloud storage and on the worker. The private
 calibration and past Slumbot journals are excluded. The VM checks digests,
 reloaded weights and numerical fixtures before scoring.
 
-Prepare once from the repository root if a local bundle does not already exist.
-
-~~~bash
-python3 -S tools/launch_range_dcfr_search.py --study continual
-~~~
-
-Submit the existing bundle with the following command.
-
-~~~bash
-python3 -S tools/launch_range_dcfr_search.py \
-  --submit-prepared outputs/cloud-hunl-p368-continual-dcfr-20261227 \
-  --wait-for-v2
-~~~
-
-The optional flag polls locally every five minutes for up to 50 hours.
-Keep the terminal open and connected until submission. Waiting provisions
-no worker. A failed dependency or a nonempty job prefix stops submission.
+Use the [v2 recovery launcher](p368_range_dcfr_v2.md#recovery-and-dependent-studies)
+to submit the recovery and both dependent studies. The original local
+continual bundle still points to the failed parent.
 
 Results go to
 `gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-continual-dcfr-20261227`.

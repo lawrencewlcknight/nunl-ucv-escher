@@ -70,14 +70,17 @@ def _worker(pipe, cpus, checkpoint, stage, assets, deadline):
 
 
 def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, first_id=0, worker=None,
-             single_cpu_workers=False):
+             single_cpu_workers=False, indices=None):
     from .combined_affinity import allocate_cpu_sets
     from .sweep_weight_evaluate import _stop
     context = mp.get_context("spawn")
     processes, channels, active = [], [], {}
+    work = range(first_id, first_id + count) if indices is None else tuple(indices)
+    if indices is not None and (first_id or len(work) != count or len(set(work)) != count
+                                or any(type(i) is not int or i < 0 for i in work)):
+        raise ValueError("Invalid explicit work indices")
     report["workers_stopped"] = False
-    next_id = first_id
-    end_id = first_id + count
+    cursor = 0
     try:
         teams = allocate_cpu_sets(2, 12)
         if single_cpu_workers:
@@ -91,9 +94,9 @@ def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, fir
             processes.append(process)
             child.close()
             channels.append(parent)
-            parent.send(next_id)
-            active[parent] = next_id
-            next_id += 1
+            parent.send(work[cursor])
+            active[parent] = work[cursor]
+            cursor += 1
         while active:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -107,14 +110,14 @@ def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, fir
                 index = active.pop(pipe)
                 if record.get("index", record.get("group_id")) != index:
                     raise RuntimeError("Unexpected worker index")
-                if next_id < end_id and time.monotonic() < deadline:
-                    active[pipe] = next_id
-                    pipe.send(next_id)
-                    next_id += 1
+                if cursor < count and time.monotonic() < deadline:
+                    active[pipe] = work[cursor]
+                    pipe.send(work[cursor])
+                    cursor += 1
                 consume(record)
                 if record.get("error"):
                     raise RuntimeError(record["error"])
-        if next_id != end_id:
+        if cursor != count:
             raise TimeoutError("Partial stage")
     finally:
         report["interrupted_stage"] = stage if active else None

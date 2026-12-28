@@ -7,11 +7,12 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import time
 import traceback
 
-from . import range_dcfr_followup as cfg, range_v2_cloud as v2
+from . import range_dcfr_followup as cfg, range_v2_cloud as v2, range_v2_recovery as recovery
 from .benchmark_sources import benchmark_profile
 from .full_root_cloud import verify_source_integrity
 from .parallel_search_cloud import download_policy, storage, write_json
@@ -25,19 +26,31 @@ ANALYTICS = ("design.json", "report.json", "summary.md", "preflight.json", "reac
              "positions.jsonl", "source_verification.json", "cloud_status.json")
 V2_FILES = {
     "range_v2_model.py": "e9697c4e3825c498ac92ba0131620bbba6354e88d2822f27e1a4a7bdc96ed1af",
-    "range_v2_study.py": "9596e9abf4478adfefdbc77174bf34bbe1ff6964e6f74c72e48de8821fe0afbc",
-    "range_v2_cloud.py": "aabe7b9de5f9d26643d1e4a87b7fb667c32c01ccc196d50a848c511c2e39b15b",
+    "range_v2_study.py": "a36129b5a6920f3fe6b7e378b32ec3f84886e0428927881ea32f61d6ec91713f",
+    "range_v2_cloud.py": "ae1fd12314f03ff7238205280750ee9b16ca0024fdb5a11c523eac28d34a423a",
+    "range_v2_recovery.py": "8f234ee9d5ef6b2ab90b6328e39a42da6a3357443c7a9895eccd735b0a10426e",
 }
-V2_SOURCE = "529cdb1786b01af5a6879fa8c4f8b341dd169217ca98d5f2a1bad39c9db1f93a"
-V2_PLAN = "7ed2ef2d6bbf69fabc75195328ce298c82165d39ffee43371c9f32ffa33eabdc"
+V2_SOURCE = recovery.ORIGINAL_SOURCE
+V2_PLAN = recovery.ORIGINAL_PLAN
 RECORDS = ("launch.json", "report.json", "cloud_status.json", "validation.json", "artifacts.json")
 INPUTS = {name: cfg.ROOT+v2.RUN+"/"+name for name in RECORDS}
 INPUTS["general.npz"] = cfg.ROOT+v2.RUN+"/artifacts/general.npz"
 
 
+def dependency(recovered_v2=None):
+    """Bind both follow-ups to the exact recovery bundle prepared with them."""
+    if recovered_v2 is None:
+        return dict(source=v2.RUN, source_sha256=V2_SOURCE, plan_sha256=V2_PLAN, source_inputs=INPUTS)
+    if (not isinstance(recovered_v2, list) or len(recovered_v2) != 2 or
+            not all(re.fullmatch("[0-9a-f]{64}", h) for h in recovered_v2)):
+        raise ValueError("Expected the recovered v2 plan and source digests")
+    return dict(source=recovery.RUN, plan_sha256=recovered_v2[0], source_sha256=recovered_v2[1],
+                source_inputs={k: uri.replace(v2.RUN, recovery.RUN) for k, uri in INPUTS.items()})
+
+
 def design():
     return dict(experiment="hunl_p368_multi_range_dcfr", candidate="robust", control="general v2",
-                source=v2.RUN, source_sha256=V2_SOURCE, plan_sha256=V2_PLAN, source_inputs=INPUTS,
+                **dependency(),
                 seed=36832901, seed_rule="seed + 2*index for both agents, plus one for search opponent",
                 positions=TARGET, rivals=["v1", "v2", "aggressive", "conservative"], seats=[0, 1],
                 reach_chunks=CHUNKS, reach_deals_per_chunk=512, early="unchanged P368",
@@ -51,15 +64,23 @@ def design():
                 live_slumbot=False, pilot=0, automatic_extension=False, reserve_seconds=RESERVE)
 
 
-def check_records(records):
+def check_records(records, recovered_v2=None):
     """Bind v2 provenance, completion, calibration and model. Never select by match score."""
     plan, report, marker, validation, artifacts = (records[k] for k in RECORDS)
     payload = {k: v for k, v in plan.items() if k != "plan_sha256"}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
                                        allow_nan=False).encode()).hexdigest()
-    if (plan["job_name"] != v2.RUN or plan["uri"] != cfg.ROOT+v2.RUN
-            or plan["source_sha256"] != V2_SOURCE or plan["plan_sha256"] != V2_PLAN or digest != V2_PLAN):
+    dep = dependency(recovered_v2)
+    if (plan["job_name"] != dep["source"] or plan["uri"] != cfg.ROOT+dep["source"]
+            or plan["source_sha256"] != dep["source_sha256"]
+            or plan["plan_sha256"] != dep["plan_sha256"] or digest != dep["plan_sha256"]):
         raise ValueError("Unexpected v2 source plan")
+    if recovered_v2 and (plan.get("study") != "v2-recovery" or plan.get("training") is not False
+            or plan.get("reference_inputs") != recovery.pins() or artifacts != recovery.manifest()
+            or report.get("recovery") != recovery.provenance()
+            or report.get("new_pairs") != len(recovery.MISSING) or report.get("completed_hands") != 2*v2.PAIRS
+            or report.get("unscored_pairs") != 0 or report.get("partial_pairs") != 0):
+        raise ValueError("Incomplete or mismatched v2 recovery")
     if (report["experiment"] != v2.design()["experiment"] or
             any(r["status"] != "COMPLETE" or r["workers_stopped"] is not True
                 or r["completed_pairs"] != v2.PAIRS or r["teacher_deals"] != v2.DEALS
@@ -81,7 +102,7 @@ def check_records(records):
     return model
 
 
-def stage_inputs(assets, uri, *, run=RUN):
+def stage_inputs(assets, uri, *, run=RUN, recovered_v2=None):
     if uri != cfg.ROOT+run:
         raise ValueError("Unexpected study destination")
     for name in cfg.pins("slumbot"):
@@ -92,9 +113,10 @@ def stage_inputs(assets, uri, *, run=RUN):
     prefix = uri+"/inputs/v2/"
     storage("cp", prefix+"receipt.json", root/"receipt.json")
     receipt = json.loads((root/"receipt.json").read_text())
-    if receipt.keys() != INPUTS.keys():
+    inputs = dependency(recovered_v2)["source_inputs"]
+    if receipt.keys() != inputs.keys():
         raise ValueError("Unexpected v2 objects")
-    for name, source in INPUTS.items():
+    for name, source in inputs.items():
         pin = receipt[name]
         path = root/name
         storage("cp", prefix+name, path)
@@ -103,7 +125,9 @@ def stage_inputs(assets, uri, *, run=RUN):
                 or hashlib.sha256(path.read_bytes()).hexdigest() != pin["sha256"]):
             raise ValueError("Invalid staged v2 input "+name)
     records = {name: json.loads((root/name).read_text()) for name in RECORDS}
-    model = check_records(records)
+    model = check_records(records, recovered_v2)
+    if recovered_v2 and receipt["validation.json"]["sha256"] != recovery.FILES["validation.json"][2]:
+        raise ValueError("Recovered calibration record changed")
     if (model["sha256"] != receipt["general.npz"]["sha256"]
             or model["bytes"] != receipt["general.npz"]["size"]):
         raise ValueError("Model does not match the v2 artifact manifest")
@@ -147,12 +171,13 @@ def _worker(pipe, cpus, checkpoint, stage, assets, deadline, *, continual=False)
         pipe.close()
 
 
-def run_worker(workspace, source_uri, output_uri, *, continual=False):
+def run_worker(workspace, source_uri, output_uri, *, continual=False, recovered_v2=None):
     if continual:
         from . import continual_cloud as experiment
         run, worker, spec = experiment.RUN, experiment.worker, experiment.design()
     else:
         run, worker, spec = RUN, _worker, design()
+    spec.update(dependency(recovered_v2))
     target, chunks = spec["positions"], spec["reach_chunks"]
     if source_uri != benchmark_profile(368)["uri"] or output_uri != cfg.ROOT+run:
         raise ValueError("Unpinned source or destination")
@@ -199,8 +224,10 @@ def run_worker(workspace, source_uri, output_uri, *, continual=False):
         assets = checkpoint.parent
         from .full_root_evaluate import _initialize
         game, blueprint = _initialize(checkpoint, None)
-        receipt, predictor = (stage_inputs(assets, output_uri, run=run) if continual
-                              else stage_inputs(assets, output_uri))
+        options = {"run": run} if continual else {}
+        if recovered_v2:
+            options["recovered_v2"] = recovered_v2
+        receipt, predictor = stage_inputs(assets, output_uri, **options)
         write_json(output/"source_verification.json", dict(archive=integrity, policy=meta,
                    frozen=reference, inputs=cfg.pins("slumbot"), v2=receipt))
         if continual:
@@ -247,6 +274,7 @@ def run_worker(workspace, source_uri, output_uri, *, continual=False):
 
 def main(*, continual=False):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--recovered-v2", nargs=2, metavar=("PLAN_SHA256", "SOURCE_SHA256"))
     for name in ("workspace", "source-uri", "output-uri"):
         parser.add_argument("--"+name, required=True)
 

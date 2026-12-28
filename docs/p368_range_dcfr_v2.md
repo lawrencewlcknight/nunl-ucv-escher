@@ -93,23 +93,46 @@ publication. No pilot, retry or automatic extension. The launcher verifies
 the regional results bucket in `europe-west1` before staging inputs and
 checks for duplicate jobs and an occupied output prefix.
 
-Prepare once from the repository root, skipping this command if the bundle
-is already prepared.
+## Recovery and dependent studies
+
+The original job `hunl-p368-range-dcfr-v2-20261227` stopped during the
+post-hand range audit. Both players had released their live inference caches.
+The audit now uses a separate oracle and the same frozen P368 blueprint,
+retaining the players' committed action probabilities.
+
+Run the following command from the HUNL repository to prepare and validate
+all three bundles locally. This step does not submit a job.
 
 ```bash
-python3 -S tools/launch_range_dcfr_search.py --study v2
+python3 -S tools/launch_range_v2_recovery.py
 ```
 
-The following command submits the prepared bundle and incurs cloud costs.
+The following command launches the paid recovery and waits locally to
+submit both follow-ups. On macOS keep the lid open and the terminal online.
 
 ```bash
-python3 -S tools/launch_range_dcfr_search.py \
-  --submit-prepared outputs/cloud-hunl-p368-range-dcfr-v2-20261227
+caffeinate -i python3 -S tools/launch_range_v2_recovery.py --submit
 ```
+
+* The launcher prepares any absent bundles under
+  `outputs/cloud-hunl-p368-range-dcfr-v2-20261227-r2/`. The subdirectories
+  are `v2-recovery`, `multi-range` and `continual`. The older bundles point
+  to the failed job and remain untouched.
+* Recovery uses the new prefix `hunl-p368-range-dcfr-v2-20261227-r2`.
+  The worker verifies exact generations and checksums, reloads both saved
+  models separately, preserves validation and uses only general v2 in play.
+  There is no new fitting, private hand replay or live API traffic.
+  Pair IDs 0–7 and 9–15 are retained. Play resumes on ID 8 and IDs 16–1199
+  with the original seeds. All 1,200 distinct IDs must pass validation.
+* The launcher polls Batch every five minutes for up to 50 hours. After
+  success it checks the recovery plan, complete pair counts, model manifest
+  and calibration. It then submits multi-range and continual independently.
+  Each may use one 24-vCPU VM for up to 16 hours. The wait uses no extra VM.
+* If interrupted while waiting, rerun the same command from the same local
+  checkout. It recognises matching jobs by their stored launch plans. Conflicting
+  plans, failed jobs or occupied prefixes without a job stop submission.
 
 Use the `download_files` list in `launch.json` for analysis. The main files
 are `report.json`, `summary.md`, `validation.json`, `private_validation.json`
-and `main.jsonl`. The model files live under `artifacts/`. Raw private
-archives stay under the staged inputs. The generated teacher examples remain
-on temporary worker storage. A non-complete job reports its stage and
-available sample and exits unsuccessfully.
+and `main.jsonl`. The model files live under `artifacts/`. A non-complete
+job reports its stage and available sample and exits unsuccessfully.

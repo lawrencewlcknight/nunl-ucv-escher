@@ -18,6 +18,7 @@ from hunl_escher import range_dcfr_cloud as cloud
 from hunl_escher import range_dcfr_extension as extension
 from hunl_escher import range_dcfr_followup as followup
 from hunl_escher import range_v2_cloud as v2
+from hunl_escher import range_v2_recovery as recovery
 from hunl_escher import multi_range_cloud as multi
 from hunl_escher import continual_cloud as continual
 from hunl_escher import offline_preflop_cloud as offline
@@ -30,11 +31,24 @@ DEFAULT_OUTPUT = Path("outputs") / ("cloud-" + DEFAULT_RUN_NAME)
 V2_STUDIES = {"multi-range": multi, "continual": continual}
 
 
-def fixed_contract(study="screen"):
+def fixed_contract(study="screen", recovered_v2=None):
+    if recovered_v2 is not None and study not in V2_STUDIES:
+        raise ValueError("Only the paired follow-ups can depend on recovered v2")
+    if study == "v2-recovery":
+        plan = fixed_contract("v2")
+        plan.update(study=study, runtime_revision=3, training=False,
+            fresh_groups=len(recovery.MISSING), recovery=recovery.provenance(),
+            task_budget_includes="Setup, pinned model reload, remaining pairs and publication",
+            publication_frequency="32 duplicate pairs plus stage boundaries and final",
+            reference_inputs=recovery.pins())
+        return plan
     if study in V2_STUDIES:
         module = V2_STUDIES[study]
         plan = fixed_contract("screen")
         design = module.design()
+        if recovered_v2 is not None:
+            design.update(multi.dependency(recovered_v2))
+            plan["recovered_v2"] = recovered_v2
         settings = dict(plan["configurations"]["range_dcfr"], seed=design["seed"])
         plan.update(study=study, experiment=design["experiment"], runtime_revision=1,
             bucket_location_type="region", bucket_location_verified_at_submission=True,
@@ -157,11 +171,12 @@ def fixed_contract(study="screen"):
 
 def validate_plan(plan):
     study = plan.get("study", "screen")
-    if any(plan.get(k) != v for k, v in fixed_contract(study).items()):
+    if any(plan.get(k) != v for k, v in fixed_contract(study, plan.get("recovered_v2")).items()):
         raise ValueError("Prepared range/DCFR contract changed")
     base.validate_plan(archive.original_plan(plan))
     if study != "screen":
-        expected = {"v2": v2.RUN, "offline-preflop": offline.RUN, "multi-range": multi.RUN, "continual": continual.RUN,
+        expected = {"v2": v2.RUN, "v2-recovery": recovery.RUN, "offline-preflop": offline.RUN,
+                    "multi-range": multi.RUN, "continual": continual.RUN,
                     **followup.RUNS}[study]
         if plan["job_name"] != expected or plan["uri"] != followup.ROOT + expected:
             raise ValueError("Use the dedicated range/DCFR follow-up job name and destination")
@@ -189,10 +204,15 @@ def make_job(plan):
     study = plan.get("study", "screen")
     module = ("sweep_slumbot_cloud" if plan["slumbot"] else
               {"screen": "range_dcfr_cloud", "extension": "range_dcfr_extension",
-               "v2": "range_v2_cloud", "offline-preflop": "offline_preflop_cloud",
+               "v2": "range_v2_cloud", "v2-recovery": "range_v2_cloud",
+               "offline-preflop": "offline_preflop_cloud",
                "multi-range": "multi_range_cloud", "continual": "continual_cloud"}[study])
     worker = ["python", "-m", "hunl_escher." + module, "--workspace", "/workspace/range-dcfr",
               "--source-uri", plan["source_uri"], "--output-uri", plan["uri"]]
+    if study == "v2-recovery":
+        worker.append("--recover")
+    if plan.get("recovered_v2"):
+        worker.extend(["--recovered-v2", *plan["recovered_v2"]])
     if plan["slumbot"]:
         if study != "slumbot":
             worker = ["env", "HUNL_RANGE_DCFR_SLUMBOT=" + study, *worker]
@@ -232,14 +252,14 @@ def verify_archive(path, study="screen"):
             elif study == "offline-preflop":
                 for module in ("preflop", "continuation", "rollouts", "preflop_cloud", "preflop_evaluate"):
                     bundle.getmember("hunl_escher/offline_" + module + ".py")
-            elif study == "v2":
+            elif study in ("v2", "v2-recovery"):
                 for module in ("cloud", "model", "study", "private"):
                     bundle.getmember("hunl_escher/range_v2_" + module + ".py")
             else:
                 bundle.getmember("hunl_escher/range_dcfr_extension.py" if study == "extension"
                                  else "hunl_escher/sweep_slumbot_cloud.py")
             frozen = dict(followup.FROZEN)
-            if study in V2_STUDIES:
+            if study in V2_STUDIES or study == "v2-recovery":
                 frozen.update(multi.V2_FILES)
             if study in ("slumbot-c4", followup.N4D_EXTENSION):
                 frozen.update(followup.N4D_SLUMBOT_FILES)
@@ -263,11 +283,11 @@ def submission_commands(directory, plan):
     return commands[:-1] + sources + history + commands[-1:]
 
 
-def build_bundle(output=None, *, run_name=None, study="screen"):
-    run_name = run_name or {"screen": DEFAULT_RUN_NAME, "v2": v2.RUN,
+def build_bundle(output=None, *, run_name=None, study="screen", recovered_v2=None):
+    run_name = run_name or {"screen": DEFAULT_RUN_NAME, "v2": v2.RUN, "v2-recovery": recovery.RUN,
                             "offline-preflop": offline.RUN, "multi-range": multi.RUN, "continual": continual.RUN, **followup.RUNS}[study]
     output = output or Path("outputs")/("cloud-"+run_name)
-    plan = dict(fixed_contract(study), job_name=run_name, uri=base.DEFAULT_BUCKET+"/"+run_name,
+    plan = dict(fixed_contract(study, recovered_v2), job_name=run_name, uri=base.DEFAULT_BUCKET+"/"+run_name,
                 source_sha256="0"*64)
     validate_plan(plan)
     directory = Path(output).resolve()
@@ -303,30 +323,31 @@ def validate_prepared(directory):
 
 
 def await_v2(plan, wait):
+    run = plan["evaluation_design"]["source"]
     end = time.monotonic()+50*3600
     previous = None
     while True:
-        state = subprocess.run(["gcloud", "batch", "jobs", "describe", v2.RUN,
+        state = subprocess.run(["gcloud", "batch", "jobs", "describe", run,
             "--project", plan["project"], "--location", plan["region"], "--format=value(status.state)"],
             check=True, capture_output=True, text=True, timeout=120).stdout.strip()
         if state == "SUCCEEDED":
             return
         if state not in {"QUEUED", "SCHEDULED", "RUNNING"}:
-            raise RuntimeError(f"v2 state {state!r} cannot supply a verified general model")
+            raise RuntimeError(f"{run} state {state!r} cannot supply a verified general model")
         if not wait:
             raise RuntimeError(f"v2 is {state}. Use --wait-for-v2 to wait locally before submission.")
         if state != previous:
-            print(f"v2 is {state}. Waiting locally before staging this job.", file=sys.stderr)
+            print(f"{run} is {state}. Waiting locally before staging this job.", file=sys.stderr)
             previous = state
         if time.monotonic() >= end:
             raise TimeoutError("Local v2 wait expired without staging the new job")
         time.sleep(300)
 
 
-def resolve_v2():
+def resolve_v2(recovered_v2=None):
     """Read small records only, then pin the model to one exact GCS generation."""
     records, receipt = {}, {}
-    for name, uri in multi.INPUTS.items():
+    for name, uri in multi.dependency(recovered_v2)["source_inputs"].items():
         meta = json.loads(subprocess.run(["gcloud", "storage", "objects", "describe", uri,
             "--format=json"], check=True, capture_output=True, timeout=120).stdout)
         generation, size = str(meta["generation"]), int(meta["size"])
@@ -342,7 +363,9 @@ def resolve_v2():
                 raise ValueError("Truncated v2 record")
             records[name] = json.loads(raw)
             receipt[name]["sha256"] = hashlib.sha256(raw).hexdigest()
-    model = multi.check_records(records)
+    model = multi.check_records(records, recovered_v2)
+    if recovered_v2 and receipt["validation.json"]["sha256"] != recovery.FILES["validation.json"][2]:
+        raise ValueError("Recovered calibration record changed")
     if receipt["general.npz"]["size"] != model["bytes"]:
         raise ValueError("General model and manifest disagree")
     receipt["general.npz"]["sha256"] = model["sha256"]
@@ -378,7 +401,7 @@ def submit_prepared(directory, *, wait_for_v2=False):
             metadata = json.loads(result.stdout)
             if str(metadata["generation"]) != pin["generation"] or int(metadata["size"]) != pin["size"]:
                 raise ValueError("Pinned range/DCFR input changed before staging")
-    receipt = resolve_v2() if requires_v2 else None
+    receipt = resolve_v2(plan.get("recovered_v2")) if requires_v2 else None
     for command in plan["commands"][:-1]:
         subprocess.run(command, check=True, timeout=300)
     if requires_v2:

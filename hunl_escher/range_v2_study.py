@@ -238,7 +238,10 @@ def range_audit(candidate, control):
     Recompute v1 with candidate commitments. Score against the control's frozen
     policy for every possible hand including rows where it reverted to P368.
     """
-    reference = LearnedBeliefs(candidate.game, candidate.oracle, candidate.config.range_floor,
+    # duplicate_group closes both live policies before returning. Their caches
+    # and decision deadlines belong to live play, never to the post-hand audit.
+    oracle = ParallelBlueprintOracle(candidate.blueprint, candidate.config.policy_cache_size, {})
+    reference = LearnedBeliefs(candidate.game, oracle, candidate.config.range_floor,
                                candidate.predictor.v1)
     reference.own_contexts.update(candidate.beliefs.own_contexts)
     reference.committed_policies.update(candidate.beliefs.committed_policies)

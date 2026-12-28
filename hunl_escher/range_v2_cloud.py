@@ -96,6 +96,9 @@ def summary(report):
     text = ["# P368 Range/DCFR v2", "", report["status"], "",
             f"Scored {report['completed_pairs']} of {PAIRS} duplicate pairs.",
             "Only complete seat swaps contribute to the general model comparison."]
+    if "recovery" in report:
+        text.append(f"Recovered {len(report['recovery']['retained_ids'])} pairs and scored "
+                    f"{report['new_pairs']} additional pairs using the original frozen models.")
     if report.get("result"):
         r = report["result"]
         low, high = r["interval"]
@@ -109,8 +112,9 @@ def summary(report):
     return "\n".join(text)+"\n"
 
 
-def run_worker(workspace, source_uri, output_uri):
-    if source_uri != benchmark_profile(368)["uri"] or output_uri != cfg.ROOT + RUN:
+def run_worker(workspace, source_uri, output_uri, *, recover=False):
+    from . import range_v2_recovery as recovery
+    if source_uri != benchmark_profile(368)["uri"] or output_uri != cfg.ROOT + (recovery.RUN if recover else RUN):
         raise ValueError("Unpinned v2 source or destination")
     started = int(os.environ["RANGE_DCFR_STARTED"])
     elapsed = time.time()-started
@@ -153,13 +157,15 @@ def run_worker(workspace, source_uri, output_uri):
         storage("cp", path, output_uri+"/artifacts/"+path.name)
         write_json(output/"artifacts.json", artifacts)
 
-    def consume(row):
+    def consume(row, *, retained=False):
         pairs.append(row)
         with (output/"main.jsonl").open("a") as stream:
             stream.write(json.dumps(row, allow_nan=False, separators=(",", ":"))+"\n")
         if row["complete"]:
             report["completed_pairs"] += 1
             report["completed_hands"] += 2
+            if recover and not retained:
+                report["new_pairs"] += 1
         if len(pairs) % 32 == 0:
             publish()
 
@@ -170,26 +176,45 @@ def run_worker(workspace, source_uri, output_uri):
         assets = checkpoint.parent
         from .full_root_evaluate import _initialize
         game, blueprint = _initialize(checkpoint, None)
-        stage_inputs(assets, output_uri)
         write_json(output/"source_verification.json",
-                   dict(archive=integrity, policy=meta, frozen=reference, inputs=pins()))
+                   dict(archive=integrity, policy=meta, frozen=reference,
+                        inputs=recovery.pins() if recover else pins()))
         from .range_v2_study import train_general, summarize_match
-        from .range_v2_private import private_study
-        publish("TEACHER")
-        parallel("teacher", DEALS, checkpoint, assets, deadline, teacher, report, worker=_worker)
-        if sorted(d["index"] for d in deals) != list(range(DEALS)):
-            raise ValueError("Incomplete or repeated teacher deal")
-        publish("TRAINING")
-        general, validation = train_general(assets, deals, cfg.load_predictor(assets/"model.npz"), deadline)
-        write_json(output/"validation.json", validation)
-        save(assets/"general.npz")
-        publish("PRIVATE_CALIBRATION")
-        private = private_study(assets, game, blueprint, general, deadline, progress)
-        write_json(output/"private_validation.json", private)
-        report["private_gain"] = private["mean_gain_nats_per_hand"]
-        save(assets/"private.npz")
+        if recover:
+            publish("RESTORE")
+            parent, retained = recovery.restore(assets, output, output_uri)
+            report.update({k: parent[k] for k in ("teacher_deals", "teacher_positions",
+                                                  "private_gain", "encoded_n4d", "encoded_c4")})
+            report.update(recovery=recovery.provenance(), new_pairs=0)
+            for name in recovery.manifest():
+                save(assets/name)
+            if artifacts != recovery.manifest():
+                raise ValueError("Recovered weights changed")
+            for row in retained:
+                consume(row, retained=True)
+            indices = recovery.MISSING
+        else:
+            from .range_v2_private import private_study
+            stage_inputs(assets, output_uri)
+            publish("TEACHER")
+            parallel("teacher", DEALS, checkpoint, assets, deadline, teacher, report, worker=_worker)
+            if sorted(d["index"] for d in deals) != list(range(DEALS)):
+                raise ValueError("Incomplete or repeated teacher deal")
+            publish("TRAINING")
+            general, validation = train_general(assets, deals, cfg.load_predictor(assets/"model.npz"), deadline)
+            write_json(output/"validation.json", validation)
+            save(assets/"general.npz")
+            publish("PRIVATE_CALIBRATION")
+            private = private_study(assets, game, blueprint, general, deadline, progress)
+            write_json(output/"private_validation.json", private)
+            report["private_gain"] = private["mean_gain_nats_per_hand"]
+            save(assets/"private.npz")
+            indices = range(PAIRS)
         publish("MAIN")
-        parallel("main", PAIRS, checkpoint, assets, deadline, consume, report, worker=_worker)
+        parallel("main", len(indices), checkpoint, assets, deadline, consume, report,
+                 worker=_worker, indices=indices)
+        if recover:
+            recovery.validate_rows(pairs, range(PAIRS))
         report["status"] = ("COMPLETE" if report["completed_pairs"] == PAIRS
                             and report["workers_stopped"] else "INCOMPLETE")
         if report["status"] == "COMPLETE":
@@ -214,6 +239,7 @@ def run_worker(workspace, source_uri, output_uri):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--recover", action="store_true")
     for name in ("workspace", "source-uri", "output-uri"):
         parser.add_argument("--"+name, required=True)
 
