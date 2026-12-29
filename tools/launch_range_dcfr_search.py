@@ -400,15 +400,8 @@ def resolve_v2(recovered_v2=None):
     return receipt
 
 
-def submit_prepared(directory, *, wait_for_v2=False):
-    plan = validate_prepared(directory)
-    requires_v2 = plan.get("study") in V2_STUDIES
-    if wait_for_v2 and not requires_v2:
-        raise ValueError("--wait-for-v2 applies only to multi-range and continual studies")
-    if requires_v2:
-        await_v2(plan, wait_for_v2)
-        if validate_prepared(directory) != plan:
-            raise ValueError("Prepared bundle changed during the v2 wait")
+def check_submission(plan, *, verified_peer=None):
+    """Run read-only checks. Only the matched v2 launcher can pass a verified peer."""
     archive.verify_bucket_location(plan)
     base.verify_remote_manifest(plan)
     result = subprocess.run(["gcloud", "batch", "jobs", "list", "--project", plan["project"],
@@ -419,6 +412,10 @@ def submit_prepared(directory, *, wait_for_v2=False):
             raise ValueError("Duplicate Batch job")
         if (plan["slumbot"] and "slumbot" in name
                 and row.get("status", {}).get("state") not in {"SUCCEEDED", "FAILED", "DELETED"}):
+            if (name == verified_peer and plan.get("study") in live_v2.RUNS
+                    and name in live_v2.RUNS.values()
+                    and row["status"]["state"] in {"QUEUED", "SCHEDULED", "RUNNING"}):
+                continue
             raise ValueError("Slumbot job still active: " + name)
     base.verify_empty_prefix(plan)
     if "study" in plan:
@@ -433,6 +430,18 @@ def submit_prepared(directory, *, wait_for_v2=False):
             metadata = json.loads(result.stdout)
             if str(metadata["generation"]) != pin["generation"] or int(metadata["size"]) != pin["size"]:
                 raise ValueError("Pinned range/DCFR input changed before staging")
+
+
+def submit_prepared(directory, *, wait_for_v2=False):
+    plan = validate_prepared(directory)
+    requires_v2 = plan.get("study") in V2_STUDIES
+    if wait_for_v2 and not requires_v2:
+        raise ValueError("--wait-for-v2 applies only to multi-range and continual studies")
+    if requires_v2:
+        await_v2(plan, wait_for_v2)
+        if validate_prepared(directory) != plan:
+            raise ValueError("Prepared bundle changed during the v2 wait")
+    check_submission(plan)
     receipt = resolve_v2(plan.get("recovered_v2")) if requires_v2 else None
     for command in plan["commands"][:-1]:
         subprocess.run(command, check=True, timeout=300)

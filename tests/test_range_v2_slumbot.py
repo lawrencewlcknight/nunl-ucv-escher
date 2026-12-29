@@ -1,6 +1,7 @@
 """Offline qualification, isolation and submission guards for the two live profiles."""
 import hashlib
 import json
+from threading import Barrier
 from types import SimpleNamespace
 
 import numpy as np
@@ -136,39 +137,76 @@ def test_private_session_accounting(study, tmp_path, policy, coordinator_preflig
     assert report["slumbot_calibration"] == (study == cfg.SPECIALIST)
 
 
-def test_sequential_submission_and_reconnect(jobs, monkeypatch):
+def test_parallel_pair_submission_and_reconnect(jobs, monkeypatch):
+    staged, launched = [], []
+    commands = [cmd for _, plan in jobs for cmd in plan["commands"][:-1]]
+    concurrent = Barrier(2, timeout=5)
+
+    def run(cmd, **kwargs):
+        if cmd in commands:
+            staged.append(cmd)
+        else:
+            assert sorted(staged) == sorted(commands)
+            assert cmd in [plan["commands"][-1] for _, plan in jobs]
+            concurrent.wait()
+            launched.append(cmd[4])
+
+    monkeypatch.setattr(pair.subprocess, "run", run)
+    monkeypatch.setattr(pair, "submitted", lambda plan: "RUNNING" if plan["job_name"] in launched else None)
+    monkeypatch.setattr(launch, "check_submission", lambda plan, verified_peer: None)
+    pair.submit(jobs)
+    pair.submit(jobs)
+    assert sorted(launched) == sorted(cfg.RUNS.values())
+    assert sorted(staged) == sorted(commands)
+
+
+def test_no_launch_when_either_stage_fails(jobs, monkeypatch):
+    def stage(plan):
+        if plan["study"] == cfg.SPECIALIST:
+            raise ValueError("Staging failed")
+    monkeypatch.setattr(pair, "submitted", lambda plan: None)
+    monkeypatch.setattr(launch, "check_submission", lambda plan, verified_peer: None)
+    monkeypatch.setattr(pair, "stage", stage)
+    monkeypatch.setattr(pair, "start", lambda plan: pytest.fail("Started with incomplete staging"))
+    with pytest.raises(ValueError, match="Staging failed"):
+        pair.submit(jobs)
+
+
+@pytest.mark.parametrize("existing", cfg.RUNS)
+def test_only_verified_counterpart_can_overlap(jobs, existing, monkeypatch):
+    peer = cfg.RUNS[existing]
+    pending = next(plan for _, plan in jobs if plan["study"] != existing)
+    monkeypatch.setattr(launch.archive, "verify_bucket_location", lambda plan: None)
+    monkeypatch.setattr(launch.base, "verify_remote_manifest", lambda plan: None)
+    monkeypatch.setattr(launch.base, "verify_empty_prefix", lambda plan: None)
+    active = [dict(name="jobs/"+peer, status={"state":"RUNNING"})]
+    pins = {v["uri"]+"#"+v["generation"]: v for v in pending["reference_inputs"].values()}
+    for name, obj in pending["source_objects"].items():
+        pins[pending["source_uri"]+"/"+name+"#"+obj["generation"]] = dict(
+            generation=obj["generation"], size=obj["bytes"])
+
+    def run(cmd, **kwargs):
+        if cmd[:4] == ["gcloud", "batch", "jobs", "list"]:
+            return SimpleNamespace(stdout=json.dumps(active))
+        assert cmd[:4] == ["gcloud", "storage", "objects", "describe"]
+        return SimpleNamespace(stdout=json.dumps(pins[cmd[4]]))
+
+    monkeypatch.setattr(pair.subprocess, "run", run)
+    monkeypatch.setattr(pair, "submitted", lambda plan: "RUNNING" if plan["study"] == existing else None)
     events = []
-    remote = {}
-    def submit(directory):
-        name = directory.name.removeprefix("cloud-")
-        events.append(name)
-        remote[name] = "RUNNING"
-    def wait(plan):
-        events.append("wait")
-        remote[plan["job_name"]] = "SUCCEEDED"
-    monkeypatch.setattr(pair, "submitted", lambda plan: remote.get(plan["job_name"]))
-    monkeypatch.setattr(launch, "submit_prepared", submit)
-    monkeypatch.setattr(pair, "wait_for_general", wait)
+    monkeypatch.setattr(pair, "stage", lambda plan: events.append(("stage", plan["study"])))
+    monkeypatch.setattr(pair, "start", lambda plan: events.append(("start", plan["study"])))
+    with pytest.raises(ValueError, match="still active"):
+        launch.check_submission(pending)
     pair.submit(jobs)
-    pair.submit(jobs)
-    assert events == [cfg.RUNS[cfg.GENERAL], "wait", cfg.RUNS[cfg.SPECIALIST], "wait"]
-
-
-@pytest.mark.parametrize("state,total,stopped,ok", [
-    ("FAILED", 8000, True, False), ("SUCCEEDED", 7999, True, False),
-    ("SUCCEEDED", 8000, False, False), ("SUCCEEDED", 8000, True, True)])
-def test_require_complete_first_sample(jobs, state, total, stopped, ok, monkeypatch):
-    plan = jobs[0][1]
-    report = dict(status="COMPLETE_WITH_DISCARDS", completed_confirmation_hands=total,
-                  experiment=plan["job_name"], workers_stopped=stopped)
-    replies = iter(["RUNNING", state, json.dumps(report)])
-    monkeypatch.setattr(pair.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=next(replies)))
-    monkeypatch.setattr(pair.time, "sleep", lambda seconds: None)
-    if ok:
-        pair.wait_for_general(plan)
-    else:
-        with pytest.raises(RuntimeError):
-            pair.wait_for_general(plan)
+    assert events == [("stage", pending["study"]), ("start", pending["study"])]
+    active.append(dict(name="jobs/hunl-slumbot-other", status={"state":"SCHEDULED"}))
+    with pytest.raises(ValueError, match="still active"):
+        pair.submit(jobs)
+    active[-1]["name"] = "jobs/" + pending["job_name"]
+    with pytest.raises(ValueError, match="Duplicate"):
+        pair.submit(jobs)
+    assert len(events) == 2
 
 
 @pytest.mark.parametrize("study", cfg.RUNS)

@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import tarfile
-import time
 
 import launch_range_dcfr_search as launch
 from launch_range_v2_recovery import submitted
@@ -32,51 +31,42 @@ def bundles(root):
     return jobs
 
 
-def wait_for_general(plan):
-    """Wait locally, spending no Batch resources on the second job while idle."""
-    end = time.monotonic() + 48 * 3600
-    previous = None
-    while True:
-        state = subprocess.run(["gcloud", "batch", "jobs", "describe", plan["job_name"],
-            "--project", plan["project"], "--location", plan["region"], "--format=value(status.state)"],
-            check=True, capture_output=True, text=True, timeout=120).stdout.strip()
-        if state == "SUCCEEDED":
-            break
-        if state not in {"QUEUED", "SCHEDULED", "RUNNING"}:
-            raise RuntimeError(f"General match state {state!r}. Specialist submission stopped.")
-        if time.monotonic() >= end:
-            raise TimeoutError("Local wait expired. Repeat --submit to reattach.")
-        if state != previous:
-            print("General match", state, "Waiting locally for completion.", flush=True)
-            previous = state
-        time.sleep(300)
-    result = subprocess.run(["gcloud", "storage", "cat", plan["uri"] + "/benchmark/report.json"],
-                            capture_output=True, check=True, timeout=120)
-    report = json.loads(result.stdout)
-    if (report.get("status") not in {"COMPLETE", "COMPLETE_WITH_DISCARDS"}
-            or report.get("experiment") != plan["job_name"]
-            or report.get("completed_confirmation_hands") != cfg.HANDS
-            or report.get("workers_stopped") is not True):
-        raise RuntimeError("Unverified general match. Specialist submission stopped.")
+def stage(plan):
+    for command in plan["commands"][:-1]:
+        subprocess.run(command, check=True, timeout=300)
+
+
+def start(plan):
+    subprocess.run(plan["commands"][-1], check=True, timeout=300)
+    print(plan["job_name"], "submitted", flush=True)
 
 
 def submit(jobs):
+    """Check both plans and stage all inputs before issuing concurrent Batch requests."""
+    if [plan["study"] for _, plan in jobs] != [cfg.GENERAL, cfg.SPECIALIST]:
+        raise ValueError("Expected the general and specialist pair")
+    pending = []
+    verified_peer = None
     for directory, plan in jobs:
         if launch.validate_prepared(directory) != plan:
-            raise ValueError("Local match bundle changed while waiting")
-        state = submitted(plan)
+            raise ValueError("Local match bundle changed")
+        state = submitted(plan)  # Reattach only after checking the exact remote launch.json.
         if state is None:
-            launch.submit_prepared(directory)
-            state = "submitted"
-        print(plan["job_name"], state, flush=True)
-        if plan["study"] == cfg.GENERAL:
-            wait_for_general(plan)
+            pending.append(plan)
+        else:
+            verified_peer = plan["job_name"]
+            print(verified_peer, state, flush=True)
+    for plan in pending:
+        launch.check_submission(plan, verified_peer=verified_peer)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(stage, pending))
+        list(pool.map(start, pending))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--submit", action="store_true",
-                        help="Start or reattach to the general match, wait locally, then start the specialist")
+                        help="Submit both matches concurrently or reconnect to existing jobs")
     args = parser.parse_args()
     jobs = bundles(Path("outputs"))
     for directory, plan in jobs:
@@ -84,7 +74,7 @@ def main():
     if args.submit:
         submit(jobs)
     else:
-        print("Prepared locally. Use --submit to launch both in sequence.")
+        print("Prepared locally. Use --submit to launch both concurrently.")
 
 
 if __name__ == "__main__":

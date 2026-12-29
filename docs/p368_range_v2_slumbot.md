@@ -13,25 +13,19 @@ Each job stages the P368 checkpoint, the shared first-generation range model and
 
 ## Launch
 
-Run from the HUNL repository with an authenticated Google Cloud CLI. This first command only prepares and checks both local bundles. The second submits the general match, waits locally, then submits the specialist after the general job succeeds and reports 8,000 settled hands and stopped workers.
+Run from the HUNL repository with an authenticated Google Cloud CLI.
 
 ```sh
-python3 -S tools/launch_range_v2_slumbot.py
-caffeinate -i python3 -S tools/launch_range_v2_slumbot.py --submit
+python3 -S tools/launch_range_v2_slumbot.py --submit
 ```
 
-On macOS keep the computer online with the lid open until the specialist is submitted. Elsewhere omit `caffeinate -i`. A disconnected local launcher leaves the submitted Batch task running. Repeat the submit command from the same checkout to reconnect using the original local bundles. The local wait expires after 48 hours. The launcher checks the remote plan before reattaching, refuses duplicates and does not retry failed jobs.
+Omit `--submit` for local preparation only. The launcher checks both plans and stages both sets of inputs before submitting the Batch jobs concurrently. Google schedules their VMs independently. You can close the terminal once both submissions are confirmed. The jobs need 96 vCPUs in total when both are running.
 
-For manual submission use the following commands individually after preparing both bundles. Wait for the general match to finish before submitting the specialist.
-
-```sh
-python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hunl-p368-range-dcfr-v2-general-slumbot-20261229
-python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hunl-p368-range-dcfr-v2-specialist-slumbot-20261229
-```
+Repeat the command from the same checkout to check existing jobs without duplicating them. The launcher verifies the remote plans before reattaching and refuses unrelated active Slumbot jobs. It never retries failed jobs. Individual submissions through the single-job launcher retain the original overlap restriction.
 
 ## Compute and reporting
 
-Each job runs one `n4d-custom-48-32768` in `praxis-citron-391817`, `us-central1`. The VM has 48 vCPUs and 32 GiB of RAM. Batch requests 28 GiB for the task. Four simultaneous hands each have a dedicated set of 12 vCPUs. Requests share one paced connection path with a minimum 0.5-second interval. Each job allows up to three hours for setup, 36 hours for play and 15 minutes for publication. The launcher verifies regional `europe-west1` storage before staging.
+Each job runs one `n4d-custom-48-32768` in `praxis-citron-391817`, `us-central1`. The VM has 48 vCPUs and 32 GiB of RAM. Batch requests 28 GiB for the task. Four simultaneous hands each have a dedicated set of 12 vCPUs. Each job independently serialises requests with a minimum 0.5-second interval. At most two requests can be in flight across both jobs. Each job allows up to three hours for setup, 36 hours for play and 15 minutes for publication. The launcher verifies regional `europe-west1` storage before staging.
 
 Preflight checks the preflop table, flop behaviour and committed probabilities, tests native search, and requires each worker to deploy turn DCFR on a fixed position. Ambiguous hands are discarded and replaced with fresh deals. Rate limits, certificate errors or three consecutive provider failures stop play. Preserve discard counts and report any incomplete sample explicitly.
 
