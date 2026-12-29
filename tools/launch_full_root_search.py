@@ -147,7 +147,7 @@ def make_job(plan):
     return job, script
 
 
-def source_archive(repository, destination):
+def source_archive(repository, destination, *, overrides=None):
     """Allowlist source and bind exact bytes in an embedded integrity manifest."""
     repository, records = Path(repository), {}
     with tarfile.open(destination, "w:gz") as archive:
@@ -157,9 +157,12 @@ def source_archive(repository, destination):
                 if path.is_file() and not path.is_symlink()
                 and path.suffix in (".py", ".json", ".cpp", ".h", ".hpp"))
         for path in paths:
+            name = path.relative_to(repository).as_posix()
+            if overrides:
+                path = overrides.get(name, path)
             if path.is_symlink():
                 raise ValueError("Source archive cannot include symbolic links")
-            name, contents = path.relative_to(repository).as_posix(), path.read_bytes()
+            contents = path.read_bytes()
             records[name] = hashlib.sha256(contents).hexdigest()
             info = archive.gettarinfo(str(path), arcname=name)
             archive.addfile(info, io.BytesIO(contents))

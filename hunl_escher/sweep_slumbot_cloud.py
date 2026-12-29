@@ -226,11 +226,18 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
     validate_destination(source_uri, output_uri)
     design = config.experiment_design(variant)
     n4d_dcfr = False
+    training_uri = source_uri
     if variant == "range_dcfr":
-        from . import range_dcfr_followup as dcfr
         study = config.dcfr_study()
-        n4d_dcfr = study == dcfr.N4D_EXTENSION
-        if output_uri != dcfr.ROOT + dcfr.RUNS[study]:
+        n4d_dcfr = study == config.dcfr.N4D_EXTENSION
+        inputs = config.v2 if study in config.v2.RUNS else config.dcfr
+        if inputs is config.v2:
+            if source_uri != config.v2.P368_URI:
+                raise ValueError("Expected the verified P368 benchmark copy")
+            # Separate the original training identity from the migrated GCS
+            # generation. The frozen loader reads only the job's staged inputs.
+            training_uri = base.benchmark_profile(368)["uri"]
+        if output_uri != config.dcfr.ROOT + inputs.RUNS[study]:
             raise ValueError("Only the dedicated range/DCFR Slumbot destination is allowed")
     started = float(os.environ.get("SWEEP_SLUMBOT_TASK_STARTED_UNIX", time.time()))
     if not math.isfinite(started) or started > time.time() + 1:
@@ -269,12 +276,13 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
             status["historical_source_verification"] = history_verification
             if expired():
                 return status
-        checkpoint, metadata = download_policy(source_uri, Path(workspace) / "policy",
+        checkpoint, metadata = download_policy(training_uri, Path(workspace) / "policy",
                                                 download_uri=output_uri + "/inputs")
         verification = dict(metadata, status="VERIFIED", verified_unix=time.time())
         if variant == "range_dcfr":
-            dcfr.download_inputs(study, output_uri, checkpoint.parent)
-            verification["range_dcfr_inputs"] = dcfr.pins(study)
+            verification["staging_source_uri"] = source_uri
+            inputs.download_inputs(study, output_uri, checkpoint.parent)
+            verification["range_dcfr_inputs"] = inputs.pins(study)
         write_json(output / "source_verification.json", verification)
         status["source_verification"] = verification
         if expired():

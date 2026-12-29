@@ -43,7 +43,7 @@ def _initialize(checkpoint, variant):
     return game, LoadedHUNLPolicy(game, checkpoint)
 
 
-def _decision_record(game, blueprint, configuration, spec, *, worker_id, phase, variant, predictor=None):
+def _decision_record(game, blueprint, configuration, spec, *, worker_id, phase, variant, dcfr=None):
     from .combined_search import CombinedSearchConfig, CombinedSearchPolicy
     from .river_sweep_search import RiverSweepSearchConfig, RiverSweepSearchPolicy
     validate_variant(variant)
@@ -51,9 +51,8 @@ def _decision_record(game, blueprint, configuration, spec, *, worker_id, phase, 
     config_class = CombinedSearchConfig if variant == 'combined' else RiverSweepSearchConfig
     extra = {}
     if variant == 'range_dcfr':
-        from .range_dcfr_search import RangeDCFRPolicy
-        policy_class, config_class = RangeDCFRPolicy, CombinedSearchConfig
-        extra['predictor'] = predictor
+        policy_class, extra = dcfr
+        config_class = CombinedSearchConfig
     from .modicum import HAND_INDEX
 
     class RecordedPolicy(policy_class):
@@ -72,10 +71,13 @@ def _decision_record(game, blueprint, configuration, spec, *, worker_id, phase, 
     state = fixed_position(game, spec)
     view = state.decision_view()
     policy = RecordedPolicy(game, blueprint, config_class(**configuration), **extra)
-    # Use a separate uncached inference query as the observed blueprint row.
-    prior = dict(blueprint.action_probabilities_from_view(view))
-    started, cpu_started = time.monotonic(), time.process_time()
     try:
+        if 'profile' in extra:
+            from .range_v2_slumbot_policy import replay_early_streets
+            replay_early_streets(policy, spec, view)
+        # Use a separate uncached inference query as the observed blueprint row.
+        prior = dict(blueprint.action_probabilities_from_view(view))
+        started, cpu_started = time.monotonic(), time.process_time()
         with decision_guard():
             probabilities = policy.action_probabilities_from_view(view, decision_deadline=started + 60.)
         wall, cpu = time.monotonic() - started, time.process_time() - cpu_started
@@ -102,6 +104,11 @@ def _decision_record(game, blueprint, configuration, spec, *, worker_id, phase, 
             raise ValueError('Querying action likelihood changed the committed strategy')
         diagnostic = policy.diagnostics()
         applied = diagnostic.get('searched_decisions', 0) == 1
+        if applied and 'profile' in extra:
+            # One opponent action per completed round on the fixed check/call path.
+            updates = [v.street for v, *_ in policy.beliefs.updates]
+            if updates != list(range(view.street)):
+                raise ValueError('Unexpected v2 opponent updates on the qualification path')
         mixture = (policy.last_turn_deployed_mixture if view.street == 2
                    else diagnostic.get('late_mixture_sum', 0.) if applied else 0.)
         fallback_verified = (not applied and all(abs(probabilities.get(a, 0.) - prior.get(a, 0.)) < 1e-7
@@ -130,17 +137,17 @@ def _position_worker(checkpoint, configurations, specs, cpus, worker_id, phase,
         validate_variant(variant)
         apply_cpu_set(cpus)
         game, blueprint = _initialize(checkpoint, variant)
-        predictor = None
+        dcfr = None
         if variant == 'range_dcfr':
-            from .range_dcfr_followup import load_predictor
-            predictor = load_predictor(Path(checkpoint).with_name('model.npz'))
+            from .sweep_slumbot_policy import dcfr_inputs
+            dcfr = dcfr_inputs(game, checkpoint)
         barrier.wait(timeout=max(.01, min(120., deadline - time.monotonic())))
         for spec in specs:
             if time.monotonic() + 75 >= deadline:
                 raise TimeoutError('Insufficient preflight budget for a guarded decision')
             messages.put((worker_id, 'active', dict(position=spec['name'], hard_deadline=time.monotonic() + 75.)))
             record = _decision_record(game, blueprint, configurations[variant], spec,
-                worker_id=worker_id, phase=phase, variant=variant, predictor=predictor)
+                worker_id=worker_id, phase=phase, variant=variant, dcfr=dcfr)
             record['cpu_affinity'] = list(cpus)
             messages.put((worker_id, 'record', record))
             barrier.wait(timeout=max(.01, min(120., deadline - time.monotonic())))

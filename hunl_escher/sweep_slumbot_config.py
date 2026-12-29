@@ -10,6 +10,7 @@ import os
 
 from . import combined_slumbot_config as reference
 from . import range_dcfr_followup as dcfr
+from . import range_v2_slumbot as v2
 from .card_parallel_slumbot_config import verify_source_integrity
 
 EXPERIMENT = "hunl_p368_sweep_slumbot_replication_4000_v1"
@@ -167,14 +168,14 @@ def validate_variant(variant):
 def dcfr_study():
     """The coordinator and every spawned scoring worker inherit the same profile."""
     study = os.environ.get("HUNL_RANGE_DCFR_SLUMBOT", "slumbot")
-    if study not in dcfr.SLUMBOT_PROFILES:
+    if study not in dcfr.SLUMBOT_PROFILES and study not in v2.RUNS:
         raise ValueError("Unknown Range/DCFR Slumbot study")
     return study
 
 
 def time_limits(variant, *, range_study=None):
     """Scoring and task limits shared by the launcher and the cloud worker."""
-    if variant == "range_dcfr" and (range_study or dcfr_study()) == dcfr.N4D_EXTENSION:
+    if variant == "range_dcfr" and (range_study or dcfr_study()) in (dcfr.N4D_EXTENSION, *v2.RUNS):
         play = 36 * 3600
         return play, SETUP_MAX_SECONDS + play + PUBLICATION_RESERVE_SECONDS
     return BENCHMARK_SECONDS, TASK_MAX_SECONDS
@@ -183,7 +184,8 @@ def time_limits(variant, *, range_study=None):
 def action_seed(variant="combined"):
     variant = validate_variant(variant)
     if variant == "range_dcfr":
-        return dcfr.SLUMBOT_PROFILES[dcfr_study()]["action_seed"]
+        study = dcfr_study()
+        return v2.SEEDS[study] if study in v2.RUNS else dcfr.SLUMBOT_PROFILES[study]["action_seed"]
     return ACTION_SEEDS[variant]
 
 
@@ -199,7 +201,12 @@ def verify_tested_sources(variant=None, package=None):
     if variant is not None:
         validate_variant(variant)
     if variant == "range_dcfr":
-        return dcfr.verify_sources(package)
+        record = dcfr.verify_sources(package)
+        if dcfr_study() in v2.RUNS:
+            v2.verify_sources(package)
+            record["implementation_sha256"].update(v2.FROZEN)
+            record["study"] = dcfr_study()
+        return record
     verified = reference.verify_tested_sources(package)
     return dict(verified, reference_slumbot_run=REFERENCE_RUN,
                 verification_scope="Original combined and river-sweep source bytes; no throughput edits in the sweep-only variant")
@@ -217,6 +224,8 @@ def _variant_design(variant, *, range_study=None):
     variant = validate_variant(variant)
     if variant == "range_dcfr":
         study = dcfr_study() if range_study is None else range_study
+        if study in v2.RUNS:
+            return v2.design(study)
         if study not in dcfr.SLUMBOT_PROFILES:
             raise ValueError("Unknown Range/DCFR Slumbot study")
         return dcfr.design(study)

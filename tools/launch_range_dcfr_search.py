@@ -23,6 +23,7 @@ from hunl_escher import multi_range_cloud as multi
 from hunl_escher import continual_cloud as continual
 from hunl_escher import offline_preflop_cloud as offline
 from hunl_escher import sweep_slumbot_cloud as slumbot
+from hunl_escher import range_v2_slumbot as live_v2
 
 DEFAULT_RUN_NAME = "hunl-p368-range-dcfr-search-20261222"
 DEFAULT_OUTPUT = Path("outputs") / ("cloud-" + DEFAULT_RUN_NAME)
@@ -34,6 +35,19 @@ V2_STUDIES = {"multi-range": multi, "continual": continual}
 def fixed_contract(study="screen", recovered_v2=None):
     if recovered_v2 is not None and study not in V2_STUDIES:
         raise ValueError("Only the paired follow-ups can depend on recovered v2")
+    if study in live_v2.RUNS:
+        # Start with the private standalone contract, never the pooled N4D extension.
+        plan = fixed_contract("slumbot")
+        design = slumbot.config.experiment_design("range_dcfr", range_study=study)
+        play, task = slumbot.config.time_limits("range_dcfr", range_study=study)
+        plan.update(study=study, experiment=design["experiment"], runtime_revision=3,
+            source_uri=live_v2.P368_URI,
+            source_objects={k: dict(v) for k, v in live_v2.P368_OBJECTS.items()},
+            bucket_location_verified_at_submission=True,
+            evaluation_design=design, total_hands=design["total_hand_cap"],
+            benchmark_max_seconds=play, task_max_seconds=task,
+            reference_inputs=live_v2.pins(study), publication_reserve_seconds=slumbot.PUBLICATION_RESERVE_SECONDS)
+        return plan
     if study == "v2-recovery":
         plan = fixed_contract("v2")
         plan.update(study=study, runtime_revision=3, training=False,
@@ -173,11 +187,13 @@ def validate_plan(plan):
     study = plan.get("study", "screen")
     if any(plan.get(k) != v for k, v in fixed_contract(study, plan.get("recovered_v2")).items()):
         raise ValueError("Prepared range/DCFR contract changed")
+    if study in live_v2.RUNS and ("historical_objects" in plan or "cumulative_hands" in plan):
+        raise ValueError("The two v2 matches use only fresh hands")
     base.validate_plan(archive.original_plan(plan))
     if study != "screen":
         expected = {"v2": v2.RUN, "v2-recovery": recovery.RUN, "offline-preflop": offline.RUN,
                     "multi-range": multi.RUN, "continual": continual.RUN,
-                    **followup.RUNS}[study]
+                    **followup.RUNS, **live_v2.RUNS}[study]
         if plan["job_name"] != expected or plan["uri"] != followup.ROOT + expected:
             raise ValueError("Use the dedicated range/DCFR follow-up job name and destination")
         return
@@ -259,6 +275,11 @@ def verify_archive(path, study="screen"):
                 bundle.getmember("hunl_escher/range_dcfr_extension.py" if study == "extension"
                                  else "hunl_escher/sweep_slumbot_cloud.py")
             frozen = dict(followup.FROZEN)
+            if study in live_v2.RUNS:
+                bundle.getmember("hunl_escher/range_v2_slumbot_policy.py")
+                bundle.getmember("hunl_escher/range_v2_slumbot.py")
+                frozen.update(live_v2.FROZEN)
+                frozen["sweep_slumbot.py"] = followup.N4D_SLUMBOT_FILES["sweep_slumbot.py"]
             if study in V2_STUDIES or study == "v2-recovery":
                 frozen.update(multi.V2_FILES)
             if study in ("slumbot-c4", followup.N4D_EXTENSION):
@@ -285,7 +306,7 @@ def submission_commands(directory, plan):
 
 def build_bundle(output=None, *, run_name=None, study="screen", recovered_v2=None):
     run_name = run_name or {"screen": DEFAULT_RUN_NAME, "v2": v2.RUN, "v2-recovery": recovery.RUN,
-                            "offline-preflop": offline.RUN, "multi-range": multi.RUN, "continual": continual.RUN, **followup.RUNS}[study]
+                            "offline-preflop": offline.RUN, "multi-range": multi.RUN, "continual": continual.RUN, **followup.RUNS, **live_v2.RUNS}[study]
     output = output or Path("outputs")/("cloud-"+run_name)
     plan = dict(fixed_contract(study, recovered_v2), job_name=run_name, uri=base.DEFAULT_BUCKET+"/"+run_name,
                 source_sha256="0"*64)
@@ -293,7 +314,14 @@ def build_bundle(output=None, *, run_name=None, study="screen", recovered_v2=Non
     directory = Path(output).resolve()
     directory.mkdir(parents=True, exist_ok=False)
     path = directory/"source.tar.gz"
-    archive.source_archive(Path(__file__).resolve().parents[1], path)
+    repository = Path(__file__).resolve().parents[1]
+    # Keep pre-v2 replications byte-identical to their original adapters.
+    overrides = {}
+    if study in followup.SLUMBOT_PROFILES:
+        frozen = repository / "experiments/frozen/range-dcfr-slumbot-20261226"
+        overrides = {"hunl_escher/" + name: frozen / name for name in
+                     ("sweep_slumbot_policy.py", "sweep_slumbot_preflight.py")}
+    archive.source_archive(repository, path, overrides=overrides)
     verify_archive(path, study)
     plan["source_sha256"] = base.digest(path)
     job, script = make_job(plan)
@@ -394,7 +422,11 @@ def submit_prepared(directory, *, wait_for_v2=False):
             raise ValueError("Slumbot job still active: " + name)
     base.verify_empty_prefix(plan)
     if "study" in plan:
-        for pin in (*plan["reference_inputs"].values(), *plan.get("historical_objects", {}).values()):
+        pins = [*plan["reference_inputs"].values(), *plan.get("historical_objects", {}).values()]
+        if plan["study"] in live_v2.RUNS:
+            pins.extend(dict(uri=plan["source_uri"] + "/" + name, generation=obj["generation"],
+                             size=obj["bytes"]) for name, obj in plan["source_objects"].items())
+        for pin in pins:
             result = subprocess.run(["gcloud", "storage", "objects", "describe",
                 pin["uri"] + "#" + pin["generation"], "--format=json"],
                 check=True, capture_output=True, text=True, timeout=120)
@@ -417,7 +449,7 @@ def submit_prepared(directory, *, wait_for_v2=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--study", choices=("screen", "v2", "offline-preflop", *V2_STUDIES, *followup.RUNS))
+    parser.add_argument("--study", choices=("screen", "v2", "offline-preflop", *V2_STUDIES, *followup.RUNS, *live_v2.RUNS))
     parser.add_argument("--wait-for-v2", action="store_true",
                         help="Wait locally up to 50 hours for v2 before submitting multi-range or continual")
     parser.add_argument("--run-name")

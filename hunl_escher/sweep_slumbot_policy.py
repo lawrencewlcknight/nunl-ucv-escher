@@ -20,16 +20,26 @@ def backend_module(variant):
     return river_sweep_range_search
 
 
+def dcfr_inputs(game, checkpoint):
+    """The live agent and the four-worker preflight share the same loader."""
+    from .sweep_slumbot_config import dcfr_study, v2
+    study = dcfr_study()
+    if study in v2.RUNS:
+        from .range_v2_slumbot_policy import OfflineRangeV2Policy, load_inputs
+        return OfflineRangeV2Policy, load_inputs(game, checkpoint, study)
+    from .range_dcfr_followup import load_predictor
+    from .range_dcfr_search import RangeDCFRPolicy
+    return RangeDCFRPolicy, dict(predictor=load_predictor(Path(checkpoint).with_name('model.npz')))
+
+
 def make_search_policy(variant, game, blueprint, configuration=None, *, checkpoint=None):
     """Load the selected policy and its verified configuration."""
     validate_variant(variant)
     config = search_configuration(variant) if configuration is None else dict(configuration)
     if variant == 'range_dcfr':
         from .combined_search import CombinedSearchConfig
-        from .range_dcfr_followup import load_predictor
-        from .range_dcfr_search import RangeDCFRPolicy
-        predictor = load_predictor(Path(checkpoint).with_name('model.npz'))
-        return RangeDCFRPolicy(game, blueprint, CombinedSearchConfig(**config), predictor)
+        cls, inputs = dcfr_inputs(game, checkpoint)
+        return cls(game, blueprint, CombinedSearchConfig(**config), **inputs)
     if variant == 'combined':
         from .combined_search import CombinedSearchConfig, CombinedSearchPolicy
         return CombinedSearchPolicy(game, blueprint, CombinedSearchConfig(**config))
@@ -71,7 +81,8 @@ class SweepSearchAgent(AdvancedSearchAgent):
                 if self.variant == 'range_dcfr':
                     record = dict(record, turn_solver=native.get('solver') if view.street == 2 else None,
                         range_updates={key: after.get(key, 0) - before.get(key, 0) for key in
-                            ('learned_updates', 'unsupported_updates', 'opponent_off_menu_likelihood_events')})
+                            ('learned_updates', 'unsupported_updates', 'opponent_off_menu_likelihood_events',
+                             'range_updates_0', 'range_updates_1', 'range_updates_2', 'range_updates_3')})
                 callback(dict(record, variant=self.variant, cpu_seconds=cpu,
                     effective_cores=cpu/elapsed if elapsed > 0 else None,
                     process_peak_rss_bytes=_process_peak_bytes(), search_applied=applied,
