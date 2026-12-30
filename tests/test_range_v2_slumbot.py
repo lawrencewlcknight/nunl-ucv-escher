@@ -70,29 +70,37 @@ def test_same_engine_separate_anonymous_samples(jobs, monkeypatch):
     assert pair.bundles(jobs[0][0].parent) == jobs
 
 
-def test_general_extension_preserves_agent_and_uses_only_original_general_history(
-        jobs, tmp_path, monkeypatch):
-    old = jobs[0][1]
-    output = tmp_path / "general-extension"
-    plan = launch.build_bundle(output, study=cfg.GENERAL_EXTENSION)
+@pytest.mark.parametrize("extension,parent,history,seed", [
+    (cfg.GENERAL_EXTENSION, cfg.GENERAL, cfg.GENERAL_HISTORY, 36830101),
+    (cfg.SPECIALIST_EXTENSION, cfg.SPECIALIST, cfg.SPECIALIST_HISTORY, 36830201),
+])
+def test_extension_preserves_agent_and_uses_only_its_own_original_history(
+        jobs, tmp_path, monkeypatch, extension, parent, history, seed):
+    old = next(plan for _, plan in jobs if plan["study"] == parent)
+    output = tmp_path / extension
+    plan = launch.build_bundle(output, study=extension)
     assert launch.validate_prepared(output) == plan
-    assert plan["job_name"] == cfg.RUNS[cfg.GENERAL_EXTENSION]
+    assert plan["job_name"] == cfg.RUNS[extension]
     assert plan["uri"] == cfg.v1.ROOT + plan["job_name"]
     assert plan["total_hands"] == 8000 and plan["cumulative_hands"] == 16000
     assert plan["reference_inputs"] == old["reference_inputs"]
     assert plan["source_objects"] == old["source_objects"]
     assert plan["benchmark_max_seconds"] == 36*3600 and plan["task_max_seconds"] == 141300
     assert "benchmark/cumulative_report.json" in plan["download_files"]
-    assert "HUNL_RANGE_DCFR_SLUMBOT=" + cfg.GENERAL_EXTENSION + " " in (output/"run.sh").read_text()
-    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", cfg.GENERAL_EXTENSION)
+    assert "HUNL_RANGE_DCFR_SLUMBOT=" + extension + " " in (output/"run.sh").read_text()
+    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", extension)
     design = plan["evaluation_design"]
     assert design == config.experiment_design("range_dcfr")
     assert design["reference_slumbot_run"] == old["job_name"]
     assert design["historical_pooling"] and design["historical_hands"] == 8000
     assert design["worker_seeds"] == list(range(config.action_seed("range_dcfr"),
                                                config.action_seed("range_dcfr")+4))
-    for _, other in jobs:
-        assert set(design["worker_seeds"]).isdisjoint(other["evaluation_design"]["worker_seeds"])
+    assert design["slumbot_calibration"] == (parent == cfg.SPECIALIST)
+    assert design["calibration_scale"] == float(parent == cfg.SPECIALIST)
+    assert design["worker_seeds"] == list(range(seed, seed + 4))
+    for other in cfg.RUNS:
+        if other != extension:
+            assert set(design["worker_seeds"]).isdisjoint(cfg.design(other)["worker_seeds"])
     previous = old["evaluation_design"]
     assert {k for k in design.keys() | previous.keys() if design.get(k) != previous.get(k)} == {
         "experiment", "worker_seeds", "historical_pooling", "reference_slumbot_run",
@@ -102,10 +110,13 @@ def test_general_extension_preserves_agent_and_uses_only_original_general_histor
         assert pin["uri"] == old["uri"] + "/benchmark/" + name
         assert ["gcloud", "storage", "cp", "--if-generation-match=0",
                 pin["uri"]+"#"+pin["generation"], plan["uri"]+"/inputs/history/"+name] in plan["commands"]
-    assert cfg.RUNS[cfg.SPECIALIST] not in json.dumps(plan)
-    assert "private.npz" not in json.dumps(plan)
+    other = cfg.SPECIALIST if parent == cfg.GENERAL else cfg.GENERAL
+    assert cfg.RUNS[other] not in json.dumps(plan)
+    assert cfg.MODELS[other][0] not in json.dumps(plan)
+    assert cfg.MODELS[parent][0] in plan["reference_inputs"]
+    assert plan["historical_objects"] == history
     for changes in (dict(total_hands=16000), dict(historical_objects={}), dict(uri=old["uri"]),
-                    dict(reference_inputs=jobs[1][1]["reference_inputs"]),
+                    dict(historical_objects=cfg.HISTORY[other]), dict(reference_inputs=cfg.pins(other)),
                     dict(evaluation_design=dict(design, worker_seeds=previous["worker_seeds"]))):
         with pytest.raises(ValueError):
             launch.validate_plan(dict(plan, **changes))
@@ -175,7 +186,7 @@ def test_private_session_accounting(study, tmp_path, policy, coordinator_preflig
     assert report["experiment"] == cfg.RUNS[study]
     assert report["status"] == "COMPLETE" and report["workers_stopped"]
     assert report["completed_pilot_hands"] == 0 and report["completed_confirmation_hands"] == 8
-    assert report["slumbot_calibration"] == (study == cfg.SPECIALIST)
+    assert report["slumbot_calibration"] == (study in (cfg.SPECIALIST, cfg.SPECIALIST_EXTENSION))
 
 
 def test_parallel_pair_submission_and_reconnect(jobs, monkeypatch):
@@ -248,6 +259,54 @@ def test_only_verified_counterpart_can_overlap(jobs, existing, monkeypatch):
     with pytest.raises(ValueError, match="Duplicate"):
         pair.submit(jobs)
     assert len(events) == 2
+
+
+def test_specialist_extension_only_submits_alongside_verified_general(tmp_path, monkeypatch):
+    general_dir = tmp_path / ("cloud-" + cfg.RUNS[cfg.GENERAL_EXTENSION])
+    specialist_dir = tmp_path / ("cloud-" + cfg.RUNS[cfg.SPECIALIST_EXTENSION])
+    general = launch.build_bundle(general_dir, study=cfg.GENERAL_EXTENSION)
+    specialist = launch.build_bundle(specialist_dir, study=cfg.SPECIALIST_EXTENSION)
+    for module, name in ((launch.archive, "verify_bucket_location"), (launch.base, "verify_remote_manifest"),
+                         (launch.base, "verify_empty_prefix")):
+        monkeypatch.setattr(module, name, lambda plan: None)
+    active = [dict(name="jobs/" + general["job_name"], status={"state": "RUNNING"})]
+    remote = dict(general)
+    pins = {p["uri"] + "#" + p["generation"]: p
+            for group in ("reference_inputs", "historical_objects") for p in specialist[group].values()}
+    for name, obj in specialist["source_objects"].items():
+        pins[specialist["source_uri"] + "/" + name + "#" + obj["generation"]] = dict(
+            generation=obj["generation"], size=obj["bytes"])
+    staged = []
+
+    def run(cmd, **kwargs):
+        if cmd[:4] == ["gcloud", "batch", "jobs", "list"]:
+            return SimpleNamespace(stdout=json.dumps(active))
+        if cmd[:3] == ["gcloud", "storage", "cat"]:
+            assert cmd[3] == general["uri"] + "/launch.json"
+            return SimpleNamespace(stdout=json.dumps(remote))
+        if cmd[:4] == ["gcloud", "storage", "objects", "describe"]:
+            return SimpleNamespace(stdout=json.dumps(pins[cmd[4]]))
+        staged.append(cmd)
+
+    monkeypatch.setattr(launch.subprocess, "run", run)
+    with pytest.raises(ValueError, match="still active"):
+        launch.submit_prepared(specialist_dir)
+    with pytest.raises(ValueError, match="Only the Specialist"):
+        launch.submit_prepared(general_dir, alongside_general_extension=True)
+    remote["source_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="Conflicting remote"):
+        launch.submit_prepared(specialist_dir, alongside_general_extension=True)
+    remote.update(general)
+    active.append(dict(name="jobs/other-slumbot", status={"state": "QUEUED"}))
+    with pytest.raises(ValueError, match="still active"):
+        launch.submit_prepared(specialist_dir, alongside_general_extension=True)
+    active[-1]["name"] = "jobs/" + specialist["job_name"]
+    with pytest.raises(ValueError, match="Duplicate"):
+        launch.submit_prepared(specialist_dir, alongside_general_extension=True)
+    assert not staged
+    active.pop()
+    launch.submit_prepared(specialist_dir, alongside_general_extension=True)
+    assert staged == specialist["commands"]
 
 
 @pytest.mark.parametrize("study", cfg.ORIGINAL_PAIR)

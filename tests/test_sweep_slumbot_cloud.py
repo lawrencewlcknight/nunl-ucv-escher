@@ -103,17 +103,18 @@ def test_range_dcfr_worker_stages_model_before_private_play(runtime, monkeypatch
     assert "model.npz" in status["source_verification"]["range_dcfr_inputs"]
 
 
-@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("extension", [cloud.config.dcfr.N4D_EXTENSION, cloud.config.v2.GENERAL_EXTENSION,
+                                       cloud.config.v2.SPECIALIST_EXTENSION])
 @pytest.mark.parametrize("fresh, status", [(8000, "COMPLETE"), (8000, "COMPLETE_WITH_DISCARDS"),
                                             (11, "INCOMPLETE_TIME_LIMIT")])
-def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fresh, status, v2):
+def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fresh, status, extension):
     from hunl_escher import range_dcfr_followup as v1
     from hunl_escher import sweep_slumbot_analysis as analysis
+    v2 = extension in cloud.config.v2.EXTENSIONS
     cfg = cloud.config.v2 if v2 else v1
-    reference = cfg.GENERAL if v2 else "slumbot"
+    reference = cfg.EXTENSIONS[extension] if v2 else "slumbot"
     prior_count = 8000 if v2 else 4000
-    extension = cfg.GENERAL_EXTENSION if v2 else cfg.N4D_EXTENSION
-    history = cfg.GENERAL_HISTORY if v2 else cfg.N4D_HISTORY
+    history = cfg.HISTORY[reference] if v2 else cfg.N4D_HISTORY
     code = cfg.FROZEN if v2 else cfg.N4D_SLUMBOT_FILES
     source = cfg.P368_URI if v2 else "gs://test/source"
     monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", extension)
@@ -176,16 +177,17 @@ def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fre
     with pytest.raises(ValueError, match="machine"):
         analysis.write_n4d_dcfr_report(directory, runtime.workspace / "history", extension=extension)
     if v2:
-        tampered = dict(json.loads(new["report.json"]), slumbot_calibration=True)
+        tampered = dict(json.loads(new["report.json"]), slumbot_calibration=reference != cfg.SPECIALIST)
         (directory/"report.json").write_text(json.dumps(tampered))
         with pytest.raises(ValueError, match="slumbot_calibration"):
             analysis.write_n4d_dcfr_report(directory, runtime.workspace / "history", extension=extension)
 
 
-@pytest.mark.parametrize("v2", [False, True])
-def test_n4d_extension_checks_history_before_play(runtime, monkeypatch, v2):
+@pytest.mark.parametrize("extension", [cloud.config.dcfr.N4D_EXTENSION, cloud.config.v2.GENERAL_EXTENSION,
+                                       cloud.config.v2.SPECIALIST_EXTENSION])
+def test_n4d_extension_checks_history_before_play(runtime, monkeypatch, extension):
     from hunl_escher import range_dcfr_followup as cfg
-    extension = cloud.config.v2.GENERAL_EXTENSION if v2 else cfg.N4D_EXTENSION
+    v2 = extension in cloud.config.v2.EXTENSIONS
     name = (cloud.config.v2 if v2 else cfg).RUNS[extension]
     source = cloud.config.v2.P368_URI if v2 else "gs://test/source"
     monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", extension)

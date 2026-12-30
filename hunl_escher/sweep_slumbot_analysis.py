@@ -69,8 +69,9 @@ def _descriptive(scores, complete):
 def write_n4d_dcfr_report(benchmark_directory, history, *, extension=dcfr.N4D_EXTENSION):
     """Reconcile the two N4D journals. The fresh report remains the primary result."""
     directory, history = Path(benchmark_directory), Path(history)
-    if extension == config.v2.GENERAL_EXTENSION:
-        original, pins, runs = config.v2.GENERAL, config.v2.GENERAL_HISTORY, config.v2.RUNS
+    if extension in config.v2.EXTENSIONS:
+        original = config.v2.EXTENSIONS[extension]
+        pins, runs = config.v2.HISTORY[original], config.v2.RUNS
         # The v2 runner records its live scorer and qualification code in the
         # report. The v2 predictor and preflop code are checked at worker startup.
         required = {name: config.v2.FROZEN[name] for name in dcfr.N4D_SLUMBOT_FILES}
@@ -97,8 +98,8 @@ def write_n4d_dcfr_report(benchmark_directory, history, *, extension=dcfr.N4D_EX
             raise ValueError("Unverified N4D Range/DCFR benchmark")
         if study == original:
             reference_files = report["implementation_sha256"]
-        elif extension == config.v2.GENERAL_EXTENSION and report["implementation_sha256"] != reference_files:
-            raise ValueError("General v2 scoring code differs between matches")
+        elif extension in config.v2.EXTENSIONS and report["implementation_sha256"] != reference_files:
+            raise ValueError("Range/DCFR v2 scoring code differs between matches")
         target = design["total_hand_cap"]
         scores = _scores(report, folder / "hand_results.jsonl", target)
         complete = report["status"] in ("COMPLETE", "COMPLETE_WITH_DISCARDS") and len(scores) == target

@@ -1,6 +1,6 @@
 # P368 Range/DCFR v2 against Slumbot
 
-The original two independent, private benchmarks each target **8,000 newly settled hands** with no pilot, training or historical pooling. The general agent also has a separate [8,000-hand extension](#general-agent-extension).
+The original two independent, private benchmarks each target **8,000 newly settled hands** with no pilot, training or historical pooling. Separate extensions add 8,000 hands each for [General](#general-agent-extension) and [Specialist](#specialist-agent-extension).
 
 | Study | Google Batch job | Opponent model |
 | --- | --- | --- |
@@ -42,6 +42,26 @@ python3 -S tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-hun
 The launcher checks for active Slumbot jobs and an unused destination. It stages only the original general report and per-hand results as historical data, separate from the policy inputs. The worker checks both files against their original checksums before requesting a deal.
 
 Use `benchmark/report.json` and `benchmark/hand_results.jsonl` for the fresh sample. After worker shutdown, `benchmark/cumulative_report.json` reports both matches separately and pools their individual returns for a descriptive **16,000-hand** estimate and 95% interval. The extension was chosen after seeing the first result. Only settled hands count. Check the discard and completion fields before interpreting a partial run.
+
+## Specialist agent extension
+
+`hunl-p368-range-dcfr-v2-specialist-slumbot-8k-20261230` plays **8,000 additional settled hands** with the same P368 checkpoint, offline preflop table, Slumbot-specific predictor (`private.npz`, calibration scale 1), solver and hardware as the original Specialist match. It uses four fresh action-sampling streams (36830201–36830204). There is no refitting or pilot play.
+
+Prepare the local bundle once. Skip this step if the directory already exists.
+
+```sh
+python3 -S tools/launch_range_dcfr_search.py --study slumbot-v2-specialist-8k
+```
+
+To submit only the Specialist extension, run the following command. The optional `--alongside-general-extension` flag permits overlap with the existing General extension after comparing its remote launch plan with the validated local bundle. It never starts or restarts General. Omit the flag to require an idle Slumbot queue.
+
+```sh
+python3 -S tools/launch_range_dcfr_search.py \
+  --submit-prepared outputs/cloud-hunl-p368-range-dcfr-v2-specialist-slumbot-8k-20261230 \
+  --alongside-general-extension
+```
+
+The primary result in `benchmark/report.json` covers only the new hands. The worker verifies the original Specialist report and per-hand results before play, keeping them separate from policy inputs. After workers stop, `benchmark/cumulative_report.json` reports both Specialist samples and the descriptive 16,000-hand result with a 95% interval. General hands never enter that total. Check completion and discarded hands before drawing conclusions.
 
 ## Compute and reporting
 

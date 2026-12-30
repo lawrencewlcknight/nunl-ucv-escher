@@ -47,16 +47,19 @@ def fixed_contract(study="screen", recovered_v2=None):
             evaluation_design=design, total_hands=design["total_hand_cap"],
             benchmark_max_seconds=play, task_max_seconds=task,
             reference_inputs=live_v2.pins(study), publication_reserve_seconds=slumbot.PUBLICATION_RESERVE_SECONDS)
-        if study == live_v2.GENERAL_EXTENSION:
-            original = slumbot.config.experiment_design("range_dcfr", range_study=live_v2.GENERAL)
+        if study in live_v2.EXTENSIONS:
+            parent = live_v2.EXTENSIONS[study]
+            original = slumbot.config.experiment_design("range_dcfr", range_study=parent)
             digest = hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":")).encode())
             allowed = {"experiment", "worker_seeds", "interpretation", "historical_pooling",
                        "reference_slumbot_run", "historical_hands", "cumulative_hands"}
-            if (digest.hexdigest() != "20257d4de7b3a5a7e76cbf077dbcf15033ce141624838eb1e4d236c563bc1d46"
+            if (digest.hexdigest() != live_v2.ORIGINAL_DESIGN_SHA256[parent]
                     or any(original.get(k) != design.get(k) for k in (original.keys() | design.keys()) - allowed)
-                    or set(original["worker_seeds"]).intersection(design["worker_seeds"])):
-                raise ValueError("General v2 extension differs from the original agent or reuses seeds")
-            plan.update(historical_objects=live_v2.GENERAL_HISTORY,
+                    or design["reference_slumbot_run"] != live_v2.RUNS[parent]
+                    or any(set(design["worker_seeds"]).intersection(range(first, first + 4))
+                           for other, first in live_v2.SEEDS.items() if other != study)):
+                raise ValueError("Range/DCFR v2 extension differs from the original agent or reuses seeds")
+            plan.update(historical_objects=live_v2.HISTORY[parent],
                         cumulative_hands=design["cumulative_hands"], comparison=design["interpretation"],
                         download_files=list(slumbot.DOWNLOAD_FILES))
         return plan
@@ -296,7 +299,13 @@ def verify_archive(path, study="screen"):
             if study in ("slumbot-c4", followup.N4D_EXTENSION):
                 frozen.update(followup.N4D_SLUMBOT_FILES)
             for name, digest in frozen.items():
-                if hashlib.sha256(bundle.extractfile("hunl_escher/" + name).read()).hexdigest() != digest:
+                actual = hashlib.sha256(bundle.extractfile("hunl_escher/" + name).read()).hexdigest()
+                # Bundles prepared before the Specialist extension have the original
+                # profile loader. It cannot select calibration for the new run name.
+                if (name == "range_v2_slumbot_policy.py" and study != live_v2.SPECIALIST_EXTENSION
+                        and actual == live_v2.LEGACY_LOADER_SHA256):
+                    continue
+                if actual != digest:
                     raise ValueError("Frozen range/DCFR source mismatch: " + name)
 
 
@@ -411,8 +420,10 @@ def resolve_v2(recovered_v2=None):
     return receipt
 
 
-def check_submission(plan, *, verified_peer=None):
-    """Run read-only checks. Only the matched v2 launcher can pass a verified peer."""
+def check_submission(plan, *, verified_peer=None, general_extension_dir=None):
+    """Run read-only checks. An extension overlap requires an exact matching remote plan."""
+    if general_extension_dir is not None and plan.get("study") != live_v2.SPECIALIST_EXTENSION:
+        raise ValueError("Only the Specialist extension may run alongside the General extension")
     archive.verify_bucket_location(plan)
     base.verify_remote_manifest(plan)
     result = subprocess.run(["gcloud", "batch", "jobs", "list", "--project", plan["project"],
@@ -426,6 +437,16 @@ def check_submission(plan, *, verified_peer=None):
             if (name == verified_peer and plan.get("study") in live_v2.ORIGINAL_PAIR
                     and name in (live_v2.RUNS[s] for s in live_v2.ORIGINAL_PAIR)
                     and row["status"]["state"] in {"QUEUED", "SCHEDULED", "RUNNING"}):
+                continue
+            if (general_extension_dir is not None and name == live_v2.RUNS[live_v2.GENERAL_EXTENSION]
+                    and row["status"]["state"] in {"QUEUED", "SCHEDULED", "RUNNING"}):
+                peer = validate_prepared(general_extension_dir)
+                if peer["study"] != live_v2.GENERAL_EXTENSION or peer["job_name"] != name:
+                    raise ValueError("Expected the prepared General extension")
+                remote = subprocess.run(["gcloud", "storage", "cat", peer["uri"] + "/launch.json"],
+                                        check=True, capture_output=True, text=True, timeout=120)
+                if json.loads(remote.stdout) != peer:
+                    raise ValueError("Conflicting remote General extension plan")
                 continue
             raise ValueError("Slumbot job still active: " + name)
     base.verify_empty_prefix(plan)
@@ -443,7 +464,7 @@ def check_submission(plan, *, verified_peer=None):
                 raise ValueError("Pinned range/DCFR input changed before staging")
 
 
-def submit_prepared(directory, *, wait_for_v2=False):
+def submit_prepared(directory, *, wait_for_v2=False, alongside_general_extension=False):
     plan = validate_prepared(directory)
     requires_v2 = plan.get("study") in V2_STUDIES
     if wait_for_v2 and not requires_v2:
@@ -452,7 +473,11 @@ def submit_prepared(directory, *, wait_for_v2=False):
         await_v2(plan, wait_for_v2)
         if validate_prepared(directory) != plan:
             raise ValueError("Prepared bundle changed during the v2 wait")
-    check_submission(plan)
+    if alongside_general_extension:
+        peer = Path(directory).resolve().parent / ("cloud-" + live_v2.RUNS[live_v2.GENERAL_EXTENSION])
+        check_submission(plan, general_extension_dir=peer)
+    else:
+        check_submission(plan)
     receipt = resolve_v2(plan.get("recovered_v2")) if requires_v2 else None
     for command in plan["commands"][:-1]:
         subprocess.run(command, check=True, timeout=300)
@@ -475,11 +500,16 @@ def main():
     parser.add_argument("--run-name")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--submit-prepared", type=Path)
+    parser.add_argument("--alongside-general-extension", action="store_true",
+                        help="Permit only the verified existing General extension alongside the Specialist extension")
     args = parser.parse_args()
+    if args.alongside_general_extension and not args.submit_prepared:
+        parser.error("--alongside-general-extension requires --submit-prepared")
     if args.submit_prepared:
         if args.run_name or args.output or args.study:
             parser.error("Submission accepts only --submit-prepared")
-        plan = submit_prepared(args.submit_prepared, wait_for_v2=args.wait_for_v2)
+        plan = submit_prepared(args.submit_prepared, wait_for_v2=args.wait_for_v2,
+                               alongside_general_extension=args.alongside_general_extension)
     else:
         if args.wait_for_v2:
             parser.error("--wait-for-v2 requires --submit-prepared")

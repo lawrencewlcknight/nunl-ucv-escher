@@ -1,4 +1,4 @@
-"""Frozen inputs for the private P368 v2 matches and general-agent extension.
+"""Frozen inputs for the private P368 v2 matches and their extensions.
 
 Keep this module stdlib-only for local preparation and submission.
 """
@@ -12,16 +12,25 @@ from . import range_dcfr_followup as v1
 GENERAL = "slumbot-v2-general"
 SPECIALIST = "slumbot-v2-specialist"
 GENERAL_EXTENSION = "slumbot-v2-general-8k"
+SPECIALIST_EXTENSION = "slumbot-v2-specialist-8k"
 ORIGINAL_PAIR = (GENERAL, SPECIALIST)
+EXTENSIONS = {GENERAL_EXTENSION: GENERAL, SPECIALIST_EXTENSION: SPECIALIST}
 RUNS = {
     GENERAL: "hunl-p368-range-dcfr-v2-general-slumbot-20261229",
     SPECIALIST: "hunl-p368-range-dcfr-v2-specialist-slumbot-20261229",
     GENERAL_EXTENSION: "hunl-p368-range-dcfr-v2-general-slumbot-8k-20261230",
+    SPECIALIST_EXTENSION: "hunl-p368-range-dcfr-v2-specialist-slumbot-8k-20261230",
 }
-SEEDS = {GENERAL: 36829101, SPECIALIST: 36829201, GENERAL_EXTENSION: 36830101}
+SEEDS = {GENERAL: 36829101, SPECIALIST: 36829201, GENERAL_EXTENSION: 36830101,
+         SPECIALIST_EXTENSION: 36830201}
 HANDS = 8000
-# Only the general match's two analysis files are used for pooling. Neither
-# goes in the policy input directory or influences action selection.
+# Hash each original launch.json evaluation_design using canonical JSON.
+ORIGINAL_DESIGN_SHA256 = {
+    GENERAL: "20257d4de7b3a5a7e76cbf077dbcf15033ce141624838eb1e4d236c563bc1d46",
+    SPECIALIST: "2477218a15b560517e1cf08b6e36d6b408a18d6bad05907f2f0a50c84dd00f8e",
+}
+# Each extension pools only its parent's two analysis files. Neither goes in
+# the policy input directory or influences action selection.
 GENERAL_HISTORY = {
     "report.json": dict(uri=v1.ROOT + RUNS[GENERAL] + "/benchmark/report.json",
         generation="1798649376481639", size=639795,
@@ -30,6 +39,15 @@ GENERAL_HISTORY = {
         generation="1798649379020199", size=37665701,
         sha256="1e6e8d051ab12a0f460ad2bd5e46e2dc44b1b60468b47d122cf68027c074cc71"),
 }
+SPECIALIST_HISTORY = {
+    "report.json": dict(uri=v1.ROOT + RUNS[SPECIALIST] + "/benchmark/report.json",
+        generation="1798650645678905", size=670185,
+        sha256="fdbe9beee181471c43344d0533360972cb380c59f1d6b4c1d836a4c1c9d0d235"),
+    "hand_results.jsonl": dict(uri=v1.ROOT + RUNS[SPECIALIST] + "/benchmark/hand_results.jsonl",
+        generation="1798650647355601", size=37653846,
+        sha256="6eb98e15c8dc88cb4c208a76f34e626b1858d48e0723f29b92f952f6c4ac9e05"),
+}
+HISTORY = {GENERAL: GENERAL_HISTORY, SPECIALIST: SPECIALIST_HISTORY}
 PREFLOP_RUN = "hunl-p368-offline-preflop-dcfr-20261227"
 V2_RUN = "hunl-p368-range-dcfr-v2-20261227-r2"
 # The migrated objects have different generations from the original training bucket.
@@ -39,8 +57,10 @@ P368_OBJECTS = {
     "P368.json": dict(generation="1798564165606482", bytes=7064),
     "P368.pkl": dict(generation="1798564164902424", bytes=1233680),
 }
+# The original loader only recognises the original Specialist profile name.
+LEGACY_LOADER_SHA256 = "02234dedc5be9d0f231339853f3dc253d7c09facd289b074458386b504ade41f"
 FROZEN = {
-    "range_v2_slumbot_policy.py": "02234dedc5be9d0f231339853f3dc253d7c09facd289b074458386b504ade41f",
+    "range_v2_slumbot_policy.py": "675582c2c2c9e43d5db6a8a86999c3ccfbb40a6c9d2c42ee6620dc26bbd1078e",
     "sweep_slumbot_policy.py": "8a1efe9324e580ab0dbea6e77cba375913dd906aca638883ddc4d2e7e3a72134",
     "sweep_slumbot_preflight.py": "b8b2ad77b4bc2055b35ccbe2823c5354ad4817249b97a0bdd8fe0a83d80642f2",
     "sweep_slumbot_config.py": "4be67b3961f54ce52b73cca0f6cdd904bdf84a4dc0c1d3f304140c68a0503928",
@@ -59,7 +79,7 @@ MODELS = {
     SPECIALIST: ("private.npz", "1798470741608981", 592912,
                  "885dda672c3b8368f5f2ee7f00f96d61d2feb15f38f3f2e697808ab3ebf699c5"),
 }
-MODELS[GENERAL_EXTENSION] = MODELS[GENERAL]
+MODELS.update({extension: MODELS[parent] for extension, parent in EXTENSIONS.items()})
 
 
 def pins(study):
@@ -75,7 +95,8 @@ def pins(study):
 
 
 def design(study):
-    specialist = study == SPECIALIST
+    parent = EXTENSIONS.get(study, study)
+    specialist = parent == SPECIALIST
     result = v1.design("slumbot")
     result.pop("opponent_model_weight")
     result.update(experiment=RUNS[study], reference_run=V2_RUN, preflop_run=PREFLOP_RUN,
@@ -89,10 +110,11 @@ def design(study):
         confirmation_hands=HANDS, total_hand_cap=HANDS,
         interpretation="Independent private match using " +
             ("frozen Slumbot action calibration." if specialist else "only general opponent modelling."))
-    if study == GENERAL_EXTENSION:
-        result.update(historical_pooling=True, reference_slumbot_run=RUNS[GENERAL],
+    if study in EXTENSIONS:
+        agent = "specialist" if specialist else "general"
+        result.update(historical_pooling=True, reference_slumbot_run=RUNS[parent],
             historical_hands=HANDS, cumulative_hands=2*HANDS,
-            interpretation="Primary result on 8,000 fresh general hands. Pool only with the original general match for a descriptive 16,000-hand result.")
+            interpretation=f"Primary result on 8,000 fresh {agent} hands. Pool only with the original {agent} match for a descriptive 16,000-hand result.")
     return result
 
 

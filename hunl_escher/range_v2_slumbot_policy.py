@@ -24,6 +24,8 @@ class OfflineRangeV2Policy(OfflinePolicy, RangeV2Policy):
 def load_inputs(game, checkpoint, profile):
     """Verify the selected artefacts again in each independent scoring process."""
     directory = Path(checkpoint).parent
+    # The new sampling streams belong to the run, the frozen predictor to its parent.
+    profile = study.EXTENSIONS.get(profile, profile)
     private = profile == study.SPECIALIST
     model_name = study.MODELS[profile][0]
     if (directory / ("general.npz" if private else "private.npz")).exists():

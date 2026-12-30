@@ -65,9 +65,10 @@ def download_history(root, output_uri, *, dcfr_extension=None):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=False)
     verified = {}
-    if dcfr_extension == config.v2.GENERAL_EXTENSION:
-        reference_run = config.v2.RUNS[config.v2.GENERAL]
-        pins = config.v2.GENERAL_HISTORY
+    if dcfr_extension in config.v2.EXTENSIONS:
+        parent = config.v2.EXTENSIONS[dcfr_extension]
+        reference_run = config.v2.RUNS[parent]
+        pins = config.v2.HISTORY[parent]
     elif dcfr_extension == config.dcfr.N4D_EXTENSION:
         reference_run = config.dcfr.RUNS["slumbot"]
         pins = config.dcfr.N4D_HISTORY
@@ -234,7 +235,7 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
     training_uri = source_uri
     if variant == "range_dcfr":
         study = config.dcfr_study()
-        if study in (config.dcfr.N4D_EXTENSION, config.v2.GENERAL_EXTENSION):
+        if study == config.dcfr.N4D_EXTENSION or study in config.v2.EXTENSIONS:
             dcfr_extension = study
         inputs = config.v2 if study in config.v2.RUNS else config.dcfr
         if inputs is config.v2:
