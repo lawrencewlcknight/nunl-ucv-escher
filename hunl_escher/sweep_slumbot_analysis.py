@@ -66,14 +66,24 @@ def _descriptive(scores, complete):
     return result
 
 
-def write_n4d_dcfr_report(benchmark_directory, history):
+def write_n4d_dcfr_report(benchmark_directory, history, *, extension=dcfr.N4D_EXTENSION):
     """Reconcile the two N4D journals. The fresh report remains the primary result."""
     directory, history = Path(benchmark_directory), Path(history)
-    for name, pin in dcfr.N4D_HISTORY.items():
+    if extension == config.v2.GENERAL_EXTENSION:
+        original, pins, runs = config.v2.GENERAL, config.v2.GENERAL_HISTORY, config.v2.RUNS
+        # The v2 runner records its live scorer and qualification code in the
+        # report. The v2 predictor and preflop code are checked at worker startup.
+        required = {name: config.v2.FROZEN[name] for name in dcfr.N4D_SLUMBOT_FILES}
+    elif extension == dcfr.N4D_EXTENSION:
+        original, pins, runs = "slumbot", dcfr.N4D_HISTORY, dcfr.RUNS
+        required = dcfr.N4D_SLUMBOT_FILES
+    else:
+        raise ValueError("Unknown Range/DCFR extension")
+    for name, pin in pins.items():
         if _sha(history / name) != pin["sha256"]:
             raise ValueError("Historical N4D Range/DCFR checksum mismatch: " + name)
     cohorts, pooled = [], []
-    for study, folder in (("slumbot", history), (dcfr.N4D_EXTENSION, directory)):
+    for study, folder in ((original, history), (extension, directory)):
         report = json.loads((folder / "report.json").read_text())
         design = config.experiment_design("range_dcfr", range_study=study)
         # The scorer expands the assignment description when opening its journal.
@@ -83,22 +93,26 @@ def write_n4d_dcfr_report(benchmark_directory, history):
         if (report.get("workers_stopped") is not True or report.get("smoke") is not False
                 or report.get("source_manifest_sha256") != dcfr.benchmark_profile(368)["manifest_sha256"]
                 or any(report["implementation_sha256"].get(name) != digest
-                       for name, digest in dcfr.N4D_SLUMBOT_FILES.items())):
+                       for name, digest in required.items())):
             raise ValueError("Unverified N4D Range/DCFR benchmark")
+        if study == original:
+            reference_files = report["implementation_sha256"]
+        elif extension == config.v2.GENERAL_EXTENSION and report["implementation_sha256"] != reference_files:
+            raise ValueError("General v2 scoring code differs between matches")
         target = design["total_hand_cap"]
         scores = _scores(report, folder / "hand_results.jsonl", target)
         complete = report["status"] in ("COMPLETE", "COMPLETE_WITH_DISCARDS") and len(scores) == target
-        if study == "slumbot" and not complete:
+        if study == original and not complete:
             raise ValueError("Incomplete N4D Range/DCFR reference")
         pooled.extend(scores)
-        cohorts.append(dict(name=dcfr.RUNS[study], status=report["status"], complete=complete,
+        cohorts.append(dict(name=runs[study], status=report["status"], complete=complete,
             planned_hands=target, completed_hands=len(scores), attempts=report["fresh_hand_attempts"],
             total_winnings_bb=sum(scores), estimate=_descriptive(scores, complete),
             machine=design["machine"], worker_seeds=design["worker_seeds"]))
     attempts = sum(c["attempts"] for c in cohorts)
     complete = all(c["complete"] for c in cohorts)
     result = dict(status="COMPLETE" if complete else "INCOMPLETE_EXTENSION", variant="range_dcfr",
-        primary_result="Fresh N4D hands in report.json", historical_objects=dcfr.N4D_HISTORY,
+        primary_result="Fresh N4D hands in report.json", historical_objects=pins,
         historical_hands=cohorts[0]["completed_hands"], new_hands=cohorts[1]["completed_hands"],
         planned_hands=sum(c["planned_hands"] for c in cohorts), completed_hands=len(pooled),
         attempts=attempts, unresolved_attempts=attempts - len(pooled), cohorts=cohorts,

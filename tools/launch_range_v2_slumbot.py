@@ -17,7 +17,7 @@ def bundles(root):
     """Freeze both jobs before the first deal, and reuse unchanged local plans."""
     jobs = []
     manifests = []
-    for study in (cfg.GENERAL, cfg.SPECIALIST):
+    for study in cfg.ORIGINAL_PAIR:
         directory = root / ("cloud-" + cfg.RUNS[study])
         plan = (launch.validate_prepared(directory) if directory.exists()
                 else launch.build_bundle(directory, study=study))
@@ -43,7 +43,7 @@ def start(plan):
 
 def submit(jobs):
     """Check both plans and stage all inputs before issuing concurrent Batch requests."""
-    if [plan["study"] for _, plan in jobs] != [cfg.GENERAL, cfg.SPECIALIST]:
+    if tuple(plan["study"] for _, plan in jobs) != cfg.ORIGINAL_PAIR:
         raise ValueError("Expected the general and specialist pair")
     pending = []
     verified_peer = None

@@ -47,6 +47,18 @@ def fixed_contract(study="screen", recovered_v2=None):
             evaluation_design=design, total_hands=design["total_hand_cap"],
             benchmark_max_seconds=play, task_max_seconds=task,
             reference_inputs=live_v2.pins(study), publication_reserve_seconds=slumbot.PUBLICATION_RESERVE_SECONDS)
+        if study == live_v2.GENERAL_EXTENSION:
+            original = slumbot.config.experiment_design("range_dcfr", range_study=live_v2.GENERAL)
+            digest = hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":")).encode())
+            allowed = {"experiment", "worker_seeds", "interpretation", "historical_pooling",
+                       "reference_slumbot_run", "historical_hands", "cumulative_hands"}
+            if (digest.hexdigest() != "20257d4de7b3a5a7e76cbf077dbcf15033ce141624838eb1e4d236c563bc1d46"
+                    or any(original.get(k) != design.get(k) for k in (original.keys() | design.keys()) - allowed)
+                    or set(original["worker_seeds"]).intersection(design["worker_seeds"])):
+                raise ValueError("General v2 extension differs from the original agent or reuses seeds")
+            plan.update(historical_objects=live_v2.GENERAL_HISTORY,
+                        cumulative_hands=design["cumulative_hands"], comparison=design["interpretation"],
+                        download_files=list(slumbot.DOWNLOAD_FILES))
         return plan
     if study == "v2-recovery":
         plan = fixed_contract("v2")
@@ -187,7 +199,7 @@ def validate_plan(plan):
     study = plan.get("study", "screen")
     if any(plan.get(k) != v for k, v in fixed_contract(study, plan.get("recovered_v2")).items()):
         raise ValueError("Prepared range/DCFR contract changed")
-    if study in live_v2.RUNS and ("historical_objects" in plan or "cumulative_hands" in plan):
+    if study in live_v2.ORIGINAL_PAIR and ("historical_objects" in plan or "cumulative_hands" in plan):
         raise ValueError("The two v2 matches use only fresh hands")
     base.validate_plan(archive.original_plan(plan))
     if study != "screen":
@@ -279,7 +291,6 @@ def verify_archive(path, study="screen"):
                 bundle.getmember("hunl_escher/range_v2_slumbot_policy.py")
                 bundle.getmember("hunl_escher/range_v2_slumbot.py")
                 frozen.update(live_v2.FROZEN)
-                frozen["sweep_slumbot.py"] = followup.N4D_SLUMBOT_FILES["sweep_slumbot.py"]
             if study in V2_STUDIES or study == "v2-recovery":
                 frozen.update(multi.V2_FILES)
             if study in ("slumbot-c4", followup.N4D_EXTENSION):
@@ -412,8 +423,8 @@ def check_submission(plan, *, verified_peer=None):
             raise ValueError("Duplicate Batch job")
         if (plan["slumbot"] and "slumbot" in name
                 and row.get("status", {}).get("state") not in {"SUCCEEDED", "FAILED", "DELETED"}):
-            if (name == verified_peer and plan.get("study") in live_v2.RUNS
-                    and name in live_v2.RUNS.values()
+            if (name == verified_peer and plan.get("study") in live_v2.ORIGINAL_PAIR
+                    and name in (live_v2.RUNS[s] for s in live_v2.ORIGINAL_PAIR)
                     and row["status"]["state"] in {"QUEUED", "SCHEDULED", "RUNNING"}):
                 continue
             raise ValueError("Slumbot job still active: " + name)

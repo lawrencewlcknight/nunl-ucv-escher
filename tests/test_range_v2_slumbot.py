@@ -70,10 +70,51 @@ def test_same_engine_separate_anonymous_samples(jobs, monkeypatch):
     assert pair.bundles(jobs[0][0].parent) == jobs
 
 
+def test_general_extension_preserves_agent_and_uses_only_original_general_history(
+        jobs, tmp_path, monkeypatch):
+    old = jobs[0][1]
+    output = tmp_path / "general-extension"
+    plan = launch.build_bundle(output, study=cfg.GENERAL_EXTENSION)
+    assert launch.validate_prepared(output) == plan
+    assert plan["job_name"] == cfg.RUNS[cfg.GENERAL_EXTENSION]
+    assert plan["uri"] == cfg.v1.ROOT + plan["job_name"]
+    assert plan["total_hands"] == 8000 and plan["cumulative_hands"] == 16000
+    assert plan["reference_inputs"] == old["reference_inputs"]
+    assert plan["source_objects"] == old["source_objects"]
+    assert plan["benchmark_max_seconds"] == 36*3600 and plan["task_max_seconds"] == 141300
+    assert "benchmark/cumulative_report.json" in plan["download_files"]
+    assert "HUNL_RANGE_DCFR_SLUMBOT=" + cfg.GENERAL_EXTENSION + " " in (output/"run.sh").read_text()
+    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", cfg.GENERAL_EXTENSION)
+    design = plan["evaluation_design"]
+    assert design == config.experiment_design("range_dcfr")
+    assert design["reference_slumbot_run"] == old["job_name"]
+    assert design["historical_pooling"] and design["historical_hands"] == 8000
+    assert design["worker_seeds"] == list(range(config.action_seed("range_dcfr"),
+                                               config.action_seed("range_dcfr")+4))
+    for _, other in jobs:
+        assert set(design["worker_seeds"]).isdisjoint(other["evaluation_design"]["worker_seeds"])
+    previous = old["evaluation_design"]
+    assert {k for k in design.keys() | previous.keys() if design.get(k) != previous.get(k)} == {
+        "experiment", "worker_seeds", "historical_pooling", "reference_slumbot_run",
+        "historical_hands", "cumulative_hands", "interpretation"}
+    assert set(plan["historical_objects"]) == {"hand_results.jsonl", "report.json"}
+    for name, pin in plan["historical_objects"].items():
+        assert pin["uri"] == old["uri"] + "/benchmark/" + name
+        assert ["gcloud", "storage", "cp", "--if-generation-match=0",
+                pin["uri"]+"#"+pin["generation"], plan["uri"]+"/inputs/history/"+name] in plan["commands"]
+    assert cfg.RUNS[cfg.SPECIALIST] not in json.dumps(plan)
+    assert "private.npz" not in json.dumps(plan)
+    for changes in (dict(total_hands=16000), dict(historical_objects={}), dict(uri=old["uri"]),
+                    dict(reference_inputs=jobs[1][1]["reference_inputs"]),
+                    dict(evaluation_design=dict(design, worker_seeds=previous["worker_seeds"]))):
+        with pytest.raises(ValueError):
+            launch.validate_plan(dict(plan, **changes))
+
+
 @pytest.mark.parametrize("study", cfg.RUNS)
 def test_frozen_inputs_and_hand_boundary(study, tmp_path, monkeypatch):
     monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", study)
-    generic = study == cfg.GENERAL
+    generic = study in (cfg.GENERAL, cfg.GENERAL_EXTENSION)
     game = load_hunl_game()
     tree = live.Tree(game)
     weights = tree.mask * np.arange(1., 8.)
@@ -156,7 +197,7 @@ def test_parallel_pair_submission_and_reconnect(jobs, monkeypatch):
     monkeypatch.setattr(launch, "check_submission", lambda plan, verified_peer: None)
     pair.submit(jobs)
     pair.submit(jobs)
-    assert sorted(launched) == sorted(cfg.RUNS.values())
+    assert sorted(launched) == sorted(cfg.RUNS[s] for s in (cfg.GENERAL, cfg.SPECIALIST))
     assert sorted(staged) == sorted(commands)
 
 
@@ -172,7 +213,7 @@ def test_no_launch_when_either_stage_fails(jobs, monkeypatch):
         pair.submit(jobs)
 
 
-@pytest.mark.parametrize("existing", cfg.RUNS)
+@pytest.mark.parametrize("existing", cfg.ORIGINAL_PAIR)
 def test_only_verified_counterpart_can_overlap(jobs, existing, monkeypatch):
     peer = cfg.RUNS[existing]
     pending = next(plan for _, plan in jobs if plan["study"] != existing)
@@ -209,7 +250,7 @@ def test_only_verified_counterpart_can_overlap(jobs, existing, monkeypatch):
     assert len(events) == 2
 
 
-@pytest.mark.parametrize("study", cfg.RUNS)
+@pytest.mark.parametrize("study", cfg.ORIGINAL_PAIR)
 def test_worker_uses_staged_copy_and_fresh_samples(study, tmp_path, monkeypatch):
     from hunl_escher import sweep_slumbot_cloud as cloud
     monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", study)

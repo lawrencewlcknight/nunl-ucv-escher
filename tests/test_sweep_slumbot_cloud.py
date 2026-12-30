@@ -103,12 +103,21 @@ def test_range_dcfr_worker_stages_model_before_private_play(runtime, monkeypatch
     assert "model.npz" in status["source_verification"]["range_dcfr_inputs"]
 
 
-@pytest.mark.parametrize("fresh, status", [(8000, "COMPLETE_WITH_DISCARDS"), (11, "INCOMPLETE_TIME_LIMIT")])
-def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fresh, status):
-    from hunl_escher import range_dcfr_followup as cfg
+@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("fresh, status", [(8000, "COMPLETE"), (8000, "COMPLETE_WITH_DISCARDS"),
+                                            (11, "INCOMPLETE_TIME_LIMIT")])
+def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fresh, status, v2):
+    from hunl_escher import range_dcfr_followup as v1
     from hunl_escher import sweep_slumbot_analysis as analysis
-    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", cfg.N4D_EXTENSION)
-    uri = cfg.ROOT + cfg.RUNS[cfg.N4D_EXTENSION]
+    cfg = cloud.config.v2 if v2 else v1
+    reference = cfg.GENERAL if v2 else "slumbot"
+    prior_count = 8000 if v2 else 4000
+    extension = cfg.GENERAL_EXTENSION if v2 else cfg.N4D_EXTENSION
+    history = cfg.GENERAL_HISTORY if v2 else cfg.N4D_HISTORY
+    code = cfg.FROZEN if v2 else cfg.N4D_SLUMBOT_FILES
+    source = cfg.P368_URI if v2 else "gs://test/source"
+    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", extension)
+    uri = v1.ROOT + cfg.RUNS[extension]
 
     def cohort(study, count, result, discarded):
         report = cloud.config.experiment_design("range_dcfr", range_study=study)
@@ -117,16 +126,16 @@ def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fre
         report.update(workers_stopped=True, status=result, fresh_hand_attempts=count+len(gaps),
             unresolved_hands=gaps, discarded_hands=gaps, raw={"main": scores},
             total_winnings_bb=sum(scores), completed_confirmation_hands=count, completed_pilot_hands=0,
-            source_manifest_sha256=cfg.benchmark_profile(368)["manifest_sha256"],
-            implementation_sha256=cfg.N4D_SLUMBOT_FILES, smoke=False)
+            source_manifest_sha256=v1.benchmark_profile(368)["manifest_sha256"],
+            implementation_sha256=code, smoke=False)
         hands = "".join(json.dumps(dict(event="hand_result", ordinal=i+len(gaps),
             worker_id=i%4, session_hand_id=i//4+1, raw_bb=score))+"\n" for i, score in enumerate(scores))
         return {"report.json": json.dumps(report).encode(), "hand_results.jsonl": hands.encode()}
 
-    original = cohort("slumbot", 4000, "COMPLETE", False)
+    original = cohort(reference, prior_count, "COMPLETE", False)
     for name, data in original.items():
-        monkeypatch.setitem(cfg.N4D_HISTORY[name], "size", len(data))
-        monkeypatch.setitem(cfg.N4D_HISTORY[name], "sha256", hashlib.sha256(data).hexdigest())
+        monkeypatch.setitem(history[name], "size", len(data))
+        monkeypatch.setitem(history[name], "sha256", hashlib.sha256(data).hexdigest())
 
     def storage(command, source, target):
         assert command == "cp" and source == uri + "/inputs/history/" + target.name
@@ -134,7 +143,8 @@ def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fre
 
     monkeypatch.setattr(cloud, "storage", storage)
     monkeypatch.setattr(cfg, "download_inputs", lambda *args: None)
-    new = cohort(cfg.N4D_EXTENSION, fresh, status, True)
+    discarded = int(status != "COMPLETE")
+    new = cohort(extension, fresh, status, discarded)
 
     def benchmark(experiment, output, **kwargs):
         assert kwargs["max_seconds"] == 36 * 3600
@@ -147,15 +157,16 @@ def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fre
 
     install_benchmark(monkeypatch, benchmark)
     with pytest.raises(ValueError, match="task cap"):
-        cloud.run_worker(runtime.workspace, "gs://test/source", uri, variant="range_dcfr", task_max_seconds=75600)
-    result = cloud.run_worker(runtime.workspace, "gs://test/source", uri, variant="range_dcfr", task_max_seconds=141300)
+        cloud.run_worker(runtime.workspace, source, uri, variant="range_dcfr", task_max_seconds=75600)
+    result = cloud.run_worker(runtime.workspace, source, uri, variant="range_dcfr", task_max_seconds=141300)
     assert result["status"] == status
-    assert result["historical_source_verification"]["reference_run"] == cfg.RUNS["slumbot"]
+    assert result["historical_source_verification"]["reference_run"] == cfg.RUNS[reference]
     pooled = result["cumulative_analysis"]
-    assert pooled["planned_hands"] == 12000 and pooled["completed_hands"] == fresh + 4000
-    assert pooled["attempts"] == fresh + 4001 and pooled["unresolved_attempts"] == 1
-    assert pooled["estimate"]["observations"] == [fresh + 4000] and not pooled["estimate"]["confirmatory"]
-    assert pooled["total_winnings_bb"] == -2000 + json.loads(new["report.json"])["total_winnings_bb"]
+    assert pooled["planned_hands"] == prior_count + 8000 and pooled["completed_hands"] == fresh + prior_count
+    assert pooled["attempts"] == fresh + prior_count + discarded and pooled["unresolved_attempts"] == discarded
+    assert pooled["estimate"]["observations"] == [fresh + prior_count] and not pooled["estimate"]["confirmatory"]
+    assert pooled["total_winnings_bb"] == -prior_count/2 + json.loads(new["report.json"])["total_winnings_bb"]
+    assert [c["name"] for c in pooled["cohorts"]] == [cfg.RUNS[reference], cfg.RUNS[extension]]
     assert pooled["status"] == ("COMPLETE" if fresh == 8000 else "INCOMPLETE_EXTENSION")
     directory = runtime.workspace / "results/benchmark"
     assert (directory/"report.json").read_bytes() == new["report.json"]
@@ -163,17 +174,25 @@ def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fre
     tampered = dict(json.loads(new["report.json"]), machine="c4-highcpu-48")
     (directory/"report.json").write_text(json.dumps(tampered))
     with pytest.raises(ValueError, match="machine"):
-        analysis.write_n4d_dcfr_report(directory, runtime.workspace / "history")
+        analysis.write_n4d_dcfr_report(directory, runtime.workspace / "history", extension=extension)
+    if v2:
+        tampered = dict(json.loads(new["report.json"]), slumbot_calibration=True)
+        (directory/"report.json").write_text(json.dumps(tampered))
+        with pytest.raises(ValueError, match="slumbot_calibration"):
+            analysis.write_n4d_dcfr_report(directory, runtime.workspace / "history", extension=extension)
 
 
-def test_n4d_extension_checks_history_before_play(runtime, monkeypatch):
+@pytest.mark.parametrize("v2", [False, True])
+def test_n4d_extension_checks_history_before_play(runtime, monkeypatch, v2):
     from hunl_escher import range_dcfr_followup as cfg
-    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", cfg.N4D_EXTENSION)
+    extension = cloud.config.v2.GENERAL_EXTENSION if v2 else cfg.N4D_EXTENSION
+    name = (cloud.config.v2 if v2 else cfg).RUNS[extension]
+    source = cloud.config.v2.P368_URI if v2 else "gs://test/source"
+    monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", extension)
     monkeypatch.setattr(cloud, "storage", lambda command, uri, path: path.write_bytes(b"changed"))
     install_benchmark(monkeypatch, lambda *args, **kwargs: pytest.fail("No play on corrupt history"))
     with pytest.raises(ValueError, match="checksum/size mismatch"):
-        cloud.run_worker(runtime.workspace, "gs://test/source", cfg.ROOT + cfg.RUNS[cfg.N4D_EXTENSION],
-                         variant="range_dcfr")
+        cloud.run_worker(runtime.workspace, source, cfg.ROOT + name, variant="range_dcfr")
     assert runtime.calls == [("variant", "range_dcfr")]
 
 
@@ -343,8 +362,8 @@ def test_historical_hash_mismatch_cannot_reach_live_play(runtime, monkeypatch):
 
 
 def install_history_and_analysis(monkeypatch, callback):
-    def download(root, uri, *, n4d_dcfr=False):
-        assert not n4d_dcfr
+    def download(root, uri, *, dcfr_extension=None):
+        assert dcfr_extension is None
         root = Path(root)
         root.mkdir(parents=True)
         return root, dict(status="VERIFIED", fixture=True)

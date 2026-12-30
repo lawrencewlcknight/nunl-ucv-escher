@@ -54,7 +54,7 @@ storage = base.storage
 download_policy = base.download_policy
 
 
-def download_history(root, output_uri, *, n4d_dcfr=False):
+def download_history(root, output_uri, *, dcfr_extension=None):
     """Read only the staged, checksum-pinned analytical historical inputs.
 
     The launcher stages generation-pinned originals. The worker independently
@@ -65,9 +65,14 @@ def download_history(root, output_uri, *, n4d_dcfr=False):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=False)
     verified = {}
-    if n4d_dcfr:
+    if dcfr_extension == config.v2.GENERAL_EXTENSION:
+        reference_run = config.v2.RUNS[config.v2.GENERAL]
+        pins = config.v2.GENERAL_HISTORY
+    elif dcfr_extension == config.dcfr.N4D_EXTENSION:
         reference_run = config.dcfr.RUNS["slumbot"]
         pins = config.dcfr.N4D_HISTORY
+    elif dcfr_extension is not None:
+        raise ValueError("Unknown Range/DCFR extension")
     else:
         reference_run = config.FIRST_EXTENSION if config.C4_RETURN else config.REFERENCE_RUN
         pins = {name: dict(sha256=digest, size=config.HISTORICAL_SIZES[name],
@@ -225,11 +230,12 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
     source_uri, output_uri = source_uri.rstrip("/"), output_uri.rstrip("/")
     validate_destination(source_uri, output_uri)
     design = config.experiment_design(variant)
-    n4d_dcfr = False
+    dcfr_extension = None
     training_uri = source_uri
     if variant == "range_dcfr":
         study = config.dcfr_study()
-        n4d_dcfr = study == config.dcfr.N4D_EXTENSION
+        if study in (config.dcfr.N4D_EXTENSION, config.v2.GENERAL_EXTENSION):
+            dcfr_extension = study
         inputs = config.v2 if study in config.v2.RUNS else config.dcfr
         if inputs is config.v2:
             if source_uri != config.v2.P368_URI:
@@ -269,9 +275,9 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
         provenance = config.verify_tested_sources(variant)
         write_json(output / "tested_source_verification.json", provenance)
         historical = None
-        if variant == "combined" or n4d_dcfr:
+        if variant == "combined" or dcfr_extension:
             historical, history_verification = download_history(
-                Path(workspace) / "history", output_uri, n4d_dcfr=n4d_dcfr)
+                Path(workspace) / "history", output_uri, dcfr_extension=dcfr_extension)
             write_json(output / "historical_source_verification.json", history_verification)
             status["historical_source_verification"] = history_verification
             if expired():
@@ -308,9 +314,10 @@ def run_worker(workspace, source_uri, output_uri, *, variant="combined", workers
             write_json(output / "benchmark/report.json", report)
         if historical is not None and report.get("workers_stopped") is True:
             try:
-                if n4d_dcfr:
+                if dcfr_extension:
                     from .sweep_slumbot_analysis import write_n4d_dcfr_report
-                    cumulative = write_n4d_dcfr_report(output / "benchmark", historical)
+                    cumulative = write_n4d_dcfr_report(output / "benchmark", historical,
+                                                       extension=dcfr_extension)
                 elif config.C4_RETURN:
                     cumulative = config.c4.compare(output / "benchmark", historical)
                 else:
