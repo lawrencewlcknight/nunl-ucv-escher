@@ -1,9 +1,7 @@
 """Offline tests of full-search quotas, range updates and private deployment."""
 from collections import Counter
-from dataclasses import replace
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
@@ -157,8 +155,7 @@ def test_rejected_teacher_not_counted(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("*.npz"))
 
 
-def test_bundles_and_live_profile(tmp_path, monkeypatch):
-    monkeypatch.setattr(launch,"committed_archive",lambda path:launch.archive.source_archive(launch.ROOT,path))
+def test_bundles_and_live_profile(tmp_path):
     train = launch.prepare(tmp_path)
     play = launch.prepare(tmp_path, PIN)
     assert train == launch.prepare(tmp_path) and play == launch.prepare(tmp_path,PIN)

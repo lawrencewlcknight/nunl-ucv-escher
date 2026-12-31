@@ -63,7 +63,9 @@ def make_job(plan):
 def committed_archive(path):
     """Do not upload unrelated uncommitted edits, API files or local outputs."""
     with tempfile.TemporaryDirectory() as tmp:
-        target = Path(tmp)/"head.tar"
+        # On macOS /var/folders is an alias of /private/var/folders.
+        tmp = Path(tmp).resolve()
+        target = tmp/"head.tar"
         subprocess.run(["git", "archive", "-o", str(target), "HEAD", "pyproject.toml",
             "README.md", "hunl_escher", "unbiased_escher", "adaptive_escher", "vr_deep_cfr"],
             check=True, cwd=ROOT)
@@ -71,8 +73,8 @@ def committed_archive(path):
             for member in bundle:
                 if not member.isfile():
                     continue
-                dest = Path(tmp)/member.name
-                if Path(tmp) not in dest.resolve().parents:
+                dest = tmp/member.name
+                if tmp not in dest.resolve().parents:
                     raise ValueError("Unsafe source path")
                 dest.parent.mkdir(exist_ok=True, parents=True)
                 dest.write_bytes(bundle.extractfile(member).read())
@@ -86,12 +88,12 @@ def verify(path):
             bundle.getmember("hunl_escher/range_v3_"+part+".py")
 
 
-def expected(directory, pin=None):
+def expected(directory, pin=None, *, destination=None):
     source = directory/"source.tar.gz"
     verify(source)
     plan = dict(contract(pin), source_sha256=base.digest(source))
     job, script = make_job(plan)
-    plan["commands"] = common.submission_commands(directory, plan)
+    plan["commands"] = common.submission_commands(destination or directory, plan)
     plan["plan_sha256"] = base.plan_digest(plan)
     return plan, job, script
 
@@ -101,15 +103,20 @@ def prepare(root, pin=None):
     source = directory/"source.tar.gz"
     original = directory.parent/("cloud-"+profile.TRAIN)/"source.tar.gz"
     if not directory.exists():
-        directory.mkdir(parents=True)
-        if pin:
-            shutil.copyfile(original, source)
-        else:
-            committed_archive(source)
-        plan, job, script = expected(directory, pin)
-        (directory/"run.sh").write_text(script)
-        (directory/"job.json").write_text(json.dumps(job, indent=2)+"\n")
-        (directory/"launch.json").write_text(json.dumps(plan, indent=2)+"\n")
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        # Leave no half-built launch directory if local preparation fails.
+        with tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
+            bundle = Path(tmp)/"prepared"
+            bundle.mkdir()
+            if pin:
+                shutil.copyfile(original, bundle/source.name)
+            else:
+                committed_archive(bundle/source.name)
+            plan, job, script = expected(bundle, pin, destination=directory)
+            (bundle/"run.sh").write_text(script)
+            (bundle/"job.json").write_text(json.dumps(job, indent=2)+"\n")
+            (bundle/"launch.json").write_text(json.dumps(plan, indent=2)+"\n")
+            bundle.rename(directory)
     plan, job, script = expected(directory, pin)
     if (json.loads((directory/"launch.json").read_text()) != plan
             or json.loads((directory/"job.json").read_text()) != job
