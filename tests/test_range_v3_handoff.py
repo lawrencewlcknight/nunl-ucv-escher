@@ -46,6 +46,8 @@ def test_bounded_controller(plan):
     spec = job["taskGroups"][0]["taskSpec"]
     assert spec["maxRetryCount"] == 0 and spec["maxRunDuration"] == "259200s"
     script = spec["runnables"][0]["container"]["commands"][1]
+    assert spec["runnables"][0]["container"]["imageUri"] == handoff.batch_runtime.PYTHON_IMAGE
+    assert script.index("gnupg python3") < script.index("gcloud storage cp") < script.index("exec /usr/bin/python3")
     assert plan["source_sha256"] in script and plan["plan_sha256"] in script and UID in script
     assert "sha256sum -c -" in script and "--start" not in script
     subprocess.run(["bash", "-n", "-c", script], check=True)
@@ -118,3 +120,11 @@ def test_no_blind_retry_after_submission_timeout(plan, monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         handoff.run(UID, plan["plan_sha256"])
     launch.start.assert_called_once()
+
+def test_different_active_controller_blocks_submission(plan, monkeypatch):
+    monkeypatch.setattr(handoff, "describe", Mock(return_value=row(plan)))
+    monkeypatch.setattr(subprocess, "run", Mock())
+    launch.remote.side_effect = [plan, [row(plan, "RUNNING", handoff.TRAIN+"-handoff")]]
+    with pytest.raises(ValueError, match="already active"):
+        handoff.attach(plan)
+    subprocess.run.assert_not_called()

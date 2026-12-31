@@ -11,13 +11,12 @@ import sys
 import tarfile
 import time
 
+import batch_runtime
 import launch_range_v3 as launch
 from hunl_escher.range_v3_profile import MATCH, TRAIN
 
-CONTROLLER = TRAIN + "-handoff"
+CONTROLLER = TRAIN + "-handoff-r2"
 LIMIT = 72*3600
-IMAGE = ("gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:"
-         "b4da8a04eb8ea922f0451c971b906e3a893b26a9517e4a00b6a146c7cad41cd1")
 TOOLS = ("batch_runtime", "launch_parallel_search", "launch_full_root_search",
          "launch_sweep_slumbot", "launch_range_dcfr_search", "launch_range_v3", "range_v3_handoff")
 ACTIVE = ("QUEUED", "SCHEDULED", "RUNNING")
@@ -74,9 +73,21 @@ def controller_job(plan, uid, tools):
         raise ValueError("Unexpected training location")
     # An inline archive avoids an extra writable code location. Never execute a
     # command from a storage object. Validate the archived training source first.
+    # Use the same pinned Debian image and system Python as the working trainer.
+    # No neural runtime, compiler or model data is needed on this VM.
     script = f"""set -euo pipefail
-umask 077
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${{PATH:+:$PATH}}"
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1 CLOUDSDK_CORE_PROJECT={plan['project']}
+export DEBIAN_FRONTEND=noninteractive CLOUDSDK_PYTHON=/usr/bin/python3
+apt=(apt-get -o DPkg::Lock::Timeout=600 -o APT::Update::Error-Mode=any -o Acquire::Retries=3 -qq)
+"${{apt[@]}}" update
+"${{apt[@]}}" install -y ca-certificates curl gnupg python3
+curl --fail --retry 3 https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
+echo 'deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main' > /etc/apt/sources.list.d/google-cloud-sdk.list
+chmod 0644 /usr/share/keyrings/cloud.google.gpg /etc/apt/sources.list.d/google-cloud-sdk.list
+"${{apt[@]}}" update
+"${{apt[@]}}" install -y google-cloud-cli
+umask 077
 mkdir -p /workspace/handoff/outputs/cloud-{TRAIN}
 cd /workspace/handoff
 archive=outputs/cloud-{TRAIN}/source.tar.gz
@@ -84,7 +95,7 @@ gcloud storage cp {shlex.quote(plan['uri']+'/source.tar.gz')} "$archive"
 echo "{plan['source_sha256']}  $archive" | sha256sum -c -
 tar -xzf "$archive"
 echo {shlex.quote(tools)} | base64 -d | tar -xzf -
-exec "$(gcloud info --format='value(basic.python_location)')" -u -S tools/range_v3_handoff.py {uid} {plan['plan_sha256']}
+exec /usr/bin/python3 -u -S tools/range_v3_handoff.py {uid} {plan['plan_sha256']}
 """
     if len(script.encode()) > 100000:
         raise ValueError("Handoff script exceeds safe command size")
@@ -93,8 +104,8 @@ exec "$(gcloud info --format='value(basic.python_location)')" -u -S tools/range_
                                       "plan": plan["plan_sha256"][:48]})
     spec = job["taskGroups"][0]["taskSpec"]
     spec["computeResource"] = dict(cpuMilli=1000, memoryMib=1500)
-    spec["runnables"][0]["container"] = dict(imageUri=IMAGE, entrypoint="/bin/bash",
-                                             commands=["-c", script])
+    spec["runnables"][0]["container"] = dict(
+        imageUri=batch_runtime.PYTHON_IMAGE, entrypoint="/bin/bash", commands=["-c", script])
     allocation = job["allocationPolicy"]
     allocation["location"] = {"allowedLocations": ["regions/"+plan["region"]]}
     vm = allocation["instances"][0]["policy"]
@@ -118,6 +129,11 @@ def attach(plan):
             print(MATCH, job["status"]["state"], "already exists. No submission.")
             return
     for job in jobs:
+        if (job["name"].startswith(job_name(plan, TRAIN+"-handoff"))
+                and job["name"] != job_name(plan, CONTROLLER)
+                and job["status"]["state"] in ACTIVE):
+            raise ValueError("Another handoff is already active")
+    for job in jobs:
         if job["name"] == job_name(plan, CONTROLLER):
             labels = job.get("labels", {})
             if (labels.get("training-uid") != uid.lower() or labels.get("plan") != plan["plan_sha256"][:48]
@@ -135,7 +151,7 @@ def attach(plan):
     spec.write_text(json.dumps(job, indent=2)+"\n")
     subprocess.run(["gcloud", "batch", "jobs", "submit", CONTROLLER,
                     "--project", plan["project"], "--location", plan["region"],
-                    "--config", str(spec)], check=True, timeout=300)
+                    "--config", str(spec), "--format=value(name)"], check=True, timeout=300)
     print("Submitted", CONTROLLER, "for", uid, flush=True)
 
 

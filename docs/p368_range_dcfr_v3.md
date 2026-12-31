@@ -26,14 +26,14 @@ Read the latest controller status, refreshed every 30 minutes while waiting,
 with the following command. Check Batch for the current state of each job.
 
 ```bash
-gcloud storage cat gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-range-dcfr-v3-20261231-handoff/status.json
+gcloud storage cat gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-range-dcfr-v3-20261231-handoff-r2/status.json
 gcloud batch jobs list --project praxis-citron-391817 --location us-central1 --filter='name:hunl-p368-range-dcfr-v3'
 ```
 
 | Batch job | Purpose | Hard task limit |
 | --- | --- | --- |
 | `hunl-p368-range-dcfr-v3-20261231` | Teacher generation, fitting and qualification | 64 h |
-| `hunl-p368-range-dcfr-v3-20261231-handoff` | Wait, verify and submit once | 72 h |
+| `hunl-p368-range-dcfr-v3-20261231-handoff-r2` | Wait, verify and submit once | 72 h |
 | `hunl-p368-range-dcfr-v3-slumbot-20261231` | 8,000 fresh settled hands | 39 h 15 min including up to 36 h of play |
 
 Training and scoring each use one standard `n4d-custom-48-32768` in `us-central1`, with
