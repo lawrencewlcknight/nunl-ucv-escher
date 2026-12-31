@@ -1,6 +1,6 @@
 # P368 Range/DCFR v2 against Slumbot
 
-The original two independent, private benchmarks each target **8,000 newly settled hands** with no pilot, training or historical pooling. Separate extensions add 8,000 hands each for [General](#general-agent-extension) and [Specialist](#specialist-agent-extension).
+The original two independent, private benchmarks each target **8,000 newly settled hands** with no pilot, training or historical pooling. Separate extensions add 8,000 hands each for [General](#general-agent-extension) and [Specialist](#specialist-agent-extension). The [final pair](#final-4000-hands-per-agent) adds 4,000 more hands per agent.
 
 | Study | Google Batch job | Opponent model |
 | --- | --- | --- |
@@ -62,6 +62,46 @@ python3 -S tools/launch_range_dcfr_search.py \
 ```
 
 The primary result in `benchmark/report.json` covers only the new hands. The worker verifies the original Specialist report and per-hand results before play, keeping them separate from policy inputs. After workers stop, `benchmark/cumulative_report.json` reports both Specialist samples and the descriptive 16,000-hand result with a 95% interval. General hands never enter that total. Check completion and discarded hands before drawing conclusions.
+
+## Final 4,000 hands per agent
+
+These two private jobs cover hands 16,001–20,000 in each series. Each uses
+the same predictor, calibration, preflop table, P368 checkpoint and search
+settings as its previous two matches. The launcher packages the original
+v2 Slumbot adapter from the December 30 matches. It checks the adapter and
+the underlying solver sources against their SHA-256 digests.
+
+| Agent | Batch job | Fresh action seeds |
+| --- | --- | --- |
+| General | `hunl-p368-range-dcfr-v2-general-slumbot-4k-20261231` | 36831201–36831204 |
+| Specialist | `hunl-p368-range-dcfr-v2-specialist-slumbot-4k-20261231` | 36831301–36831304 |
+
+From the repository root, prepare and check both bundles offline with the
+first command. The second command stages the inputs and submits the two
+jobs concurrently. Either job can also be submitted individually using
+`tools/launch_range_dcfr_search.py --submit-prepared outputs/cloud-<job-name>`.
+
+```bash
+python3 -S tools/launch_range_v2_slumbot.py --final-4k
+python3 -S tools/launch_range_v2_slumbot.py --final-4k --submit
+```
+
+Repeat the paired command to reconnect to existing jobs. A matching live
+counterpart can overlap after its remote plan is verified. Other active
+Slumbot jobs block submission. Allow these matches to finish before the
+separate v3 handoff checks for an idle Slumbot queue.
+
+Each job checks the two earlier reports and their individual hand journals
+using pinned generations, sizes and SHA-256 digests. Historical hands stay
+outside the policy inputs. No training, calibration updates or pilot play
+take place. Only settled hands count. Discarded attempts are recorded.
+
+The primary result in `benchmark/report.json` covers the new 4,000 hands.
+After worker shutdown, `benchmark/cumulative_report.json` reports each
+sample separately and calculates bb/100 and a descriptive 95% interval
+from all individual settled returns for that agent. A full sample requires
+8,000 + 8,000 + 4,000 hands. If play stops early, the report records the
+actual count and labels the pooled sample incomplete.
 
 ## Compute and reporting
 

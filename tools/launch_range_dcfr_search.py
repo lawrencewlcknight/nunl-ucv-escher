@@ -53,13 +53,20 @@ def fixed_contract(study="screen", recovered_v2=None):
             digest = hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":")).encode())
             allowed = {"experiment", "worker_seeds", "interpretation", "historical_pooling",
                        "reference_slumbot_run", "historical_hands", "cumulative_hands"}
+            if study in live_v2.FINAL_PAIR:
+                allowed.update(("reference_slumbot_extension", "confirmation_hands", "total_hand_cap"))
+                if (design["reference_slumbot_extension"] != live_v2.RUNS[live_v2.SECOND_SAMPLE[study]]
+                        or design["historical_hands"] != 16000 or design["cumulative_hands"] != 20000
+                        or design["total_hand_cap"] != 4000 or design["confirmation_hands"] != 4000
+                        or set(design["worker_seeds"]).intersection(range(live_v2.v3.SEED, live_v2.v3.SEED+4))):
+                    raise ValueError("Invalid final Range/DCFR v2 sample")
             if (digest.hexdigest() != live_v2.ORIGINAL_DESIGN_SHA256[parent]
                     or any(original.get(k) != design.get(k) for k in (original.keys() | design.keys()) - allowed)
                     or design["reference_slumbot_run"] != live_v2.RUNS[parent]
                     or any(set(design["worker_seeds"]).intersection(range(first, first + 4))
                            for other, first in live_v2.SEEDS.items() if other != study)):
                 raise ValueError("Range/DCFR v2 extension differs from the original agent or reuses seeds")
-            plan.update(historical_objects=live_v2.HISTORY[parent],
+            plan.update(historical_objects=live_v2.history_files(study),
                         cumulative_hands=design["cumulative_hands"], comparison=design["interpretation"],
                         download_files=list(slumbot.DOWNLOAD_FILES))
         return plan
@@ -293,7 +300,7 @@ def verify_archive(path, study="screen"):
             if study in live_v2.RUNS:
                 bundle.getmember("hunl_escher/range_v2_slumbot_policy.py")
                 bundle.getmember("hunl_escher/range_v2_slumbot.py")
-                frozen.update(live_v2.FROZEN)
+                frozen.update(live_v2.FINAL_FROZEN if study in live_v2.FINAL_PAIR else live_v2.FROZEN)
             if study in V2_STUDIES or study == "v2-recovery":
                 frozen.update(multi.V2_FILES)
             if study in ("slumbot-c4", followup.N4D_EXTENSION):
@@ -302,12 +309,12 @@ def verify_archive(path, study="screen"):
                 actual = hashlib.sha256(bundle.extractfile("hunl_escher/" + name).read()).hexdigest()
                 # Bundles prepared before the Specialist extension have the original
                 # profile loader. It cannot select calibration for the new run name.
-                if (name == "range_v2_slumbot_policy.py" and study != live_v2.SPECIALIST_EXTENSION
+                if (name == "range_v2_slumbot_policy.py" and study not in (*live_v2.FINAL_PAIR, live_v2.SPECIALIST_EXTENSION)
                         and actual == live_v2.LEGACY_LOADER_SHA256):
                     continue
                 # Prepared v2 bundles from before the opt-in v3 adapter.
                 if (name == "sweep_slumbot_policy.py" and study in live_v2.MODELS and
-                        actual == "8a1efe9324e580ab0dbea6e77cba375913dd906aca638883ddc4d2e7e3a72134"):
+                        actual == live_v2.V2_ADAPTER_SHA256):
                     continue
                 if actual != digest:
                     raise ValueError("Frozen range/DCFR source mismatch: " + name)
@@ -345,6 +352,9 @@ def build_bundle(output=None, *, run_name=None, study="screen", recovered_v2=Non
         frozen = repository / "experiments/frozen/range-dcfr-slumbot-20261226"
         overrides = {"hunl_escher/" + name: frozen / name for name in
                      ("sweep_slumbot_policy.py", "sweep_slumbot_preflight.py")}
+    if study in live_v2.FINAL_PAIR:
+        frozen = repository / "experiments/frozen/range-dcfr-v2-slumbot-20261230"
+        overrides["hunl_escher/sweep_slumbot_policy.py"] = frozen / "sweep_slumbot_policy.py"
     archive.source_archive(repository, path, overrides=overrides)
     verify_archive(path, study)
     plan["source_sha256"] = base.digest(path)
@@ -438,8 +448,9 @@ def check_submission(plan, *, verified_peer=None, general_extension_dir=None):
             raise ValueError("Duplicate Batch job")
         if (plan["slumbot"] and "slumbot" in name
                 and row.get("status", {}).get("state") not in {"SUCCEEDED", "FAILED", "DELETED"}):
-            if (name == verified_peer and plan.get("study") in live_v2.ORIGINAL_PAIR
-                    and name in (live_v2.RUNS[s] for s in live_v2.ORIGINAL_PAIR)
+            pair = live_v2.FINAL_PAIR if plan.get("study") in live_v2.FINAL_PAIR else live_v2.ORIGINAL_PAIR
+            if (name == verified_peer and plan.get("study") in pair
+                    and name in (live_v2.RUNS[s] for s in pair)
                     and row["status"]["state"] in {"QUEUED", "SCHEDULED", "RUNNING"}):
                 continue
             if (general_extension_dir is not None and name == live_v2.RUNS[live_v2.GENERAL_EXTENSION]

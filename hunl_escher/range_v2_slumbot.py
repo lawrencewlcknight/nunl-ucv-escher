@@ -15,29 +15,38 @@ GENERAL = "slumbot-v2-general"
 SPECIALIST = "slumbot-v2-specialist"
 GENERAL_EXTENSION = "slumbot-v2-general-8k"
 SPECIALIST_EXTENSION = "slumbot-v2-specialist-8k"
+GENERAL_FINAL = "slumbot-v2-general-4k"
+SPECIALIST_FINAL = "slumbot-v2-specialist-4k"
 ORIGINAL_PAIR = (GENERAL, SPECIALIST)
-EXTENSIONS = {GENERAL_EXTENSION: GENERAL, SPECIALIST_EXTENSION: SPECIALIST}
+FINAL_PAIR = (GENERAL_FINAL, SPECIALIST_FINAL)
+# Always resolve directly to the original policy, even for the third sample.
+EXTENSIONS = {GENERAL_EXTENSION: GENERAL, SPECIALIST_EXTENSION: SPECIALIST,
+              GENERAL_FINAL: GENERAL, SPECIALIST_FINAL: SPECIALIST}
+SECOND_SAMPLE = {GENERAL_FINAL: GENERAL_EXTENSION, SPECIALIST_FINAL: SPECIALIST_EXTENSION}
 RUNS = {
     GENERAL: "hunl-p368-range-dcfr-v2-general-slumbot-20261229",
     SPECIALIST: "hunl-p368-range-dcfr-v2-specialist-slumbot-20261229",
     GENERAL_EXTENSION: "hunl-p368-range-dcfr-v2-general-slumbot-8k-20261230",
     SPECIALIST_EXTENSION: "hunl-p368-range-dcfr-v2-specialist-slumbot-8k-20261230",
+    GENERAL_FINAL: "hunl-p368-range-dcfr-v2-general-slumbot-4k-20261231",
+    SPECIALIST_FINAL: "hunl-p368-range-dcfr-v2-specialist-slumbot-4k-20261231",
 }
 SEEDS = {GENERAL: 36829101, SPECIALIST: 36829201, GENERAL_EXTENSION: 36830101,
-         SPECIALIST_EXTENSION: 36830201}
+         SPECIALIST_EXTENSION: 36830201, GENERAL_FINAL: 36831201, SPECIALIST_FINAL: 36831301}
 # The live coordinator and spawned workers receive the qualified checkpoint
 # together. Legacy v2 launchers never enumerate v3 as a standalone profile.
 if os.environ.get("HUNL_RANGE_DCFR_SLUMBOT") == v3.PROFILE:
     RUNS[v3.PROFILE] = v3.MATCH
     SEEDS[v3.PROFILE] = v3.SEED
 HANDS = 8000
+FINAL_HANDS = 4000
 # Hash each original launch.json evaluation_design using canonical JSON.
 ORIGINAL_DESIGN_SHA256 = {
     GENERAL: "20257d4de7b3a5a7e76cbf077dbcf15033ce141624838eb1e4d236c563bc1d46",
     SPECIALIST: "2477218a15b560517e1cf08b6e36d6b408a18d6bad05907f2f0a50c84dd00f8e",
 }
-# Each extension pools only its parent's two analysis files. Neither goes in
-# the policy input directory or influences action selection.
+# Each completed sample contributes its own report and hand results.
+# These files stay separate from all policy inputs.
 GENERAL_HISTORY = {
     "report.json": dict(uri=v1.ROOT + RUNS[GENERAL] + "/benchmark/report.json",
         generation="1798649376481639", size=639795,
@@ -55,6 +64,39 @@ SPECIALIST_HISTORY = {
         sha256="6eb98e15c8dc88cb4c208a76f34e626b1858d48e0723f29b92f952f6c4ac9e05"),
 }
 HISTORY = {GENERAL: GENERAL_HISTORY, SPECIALIST: SPECIALIST_HISTORY}
+SECOND_HISTORY = {
+    GENERAL_EXTENSION: {
+        "report.json": dict(uri=v1.ROOT + RUNS[GENERAL_EXTENSION] + "/benchmark/report.json",
+            generation="1798721855142096", size=668554,
+            sha256="51b5f3e9f14ba39f48023a9bd0e4e605b5970a63d11457ba55ef5ced4116d9f4"),
+        "hand_results.jsonl": dict(uri=v1.ROOT + RUNS[GENERAL_EXTENSION] + "/benchmark/hand_results.jsonl",
+            generation="1798721856645706", size=37638485,
+            sha256="e10d29b382f2f787619d1aabe723f4caa468e1f378e84cb4995982fe4316e433"),
+    },
+    SPECIALIST_EXTENSION: {
+        "report.json": dict(uri=v1.ROOT + RUNS[SPECIALIST_EXTENSION] + "/benchmark/report.json",
+            generation="1798726624332874", size=659581,
+            sha256="1542d06f2fe853d9165ecebad2218147bfef231b9d73bc4b2eb1bb4a51a30de9"),
+        "hand_results.jsonl": dict(uri=v1.ROOT + RUNS[SPECIALIST_EXTENSION] + "/benchmark/hand_results.jsonl",
+            generation="1798726626455572", size=37623815,
+            sha256="b3f09f393860372eab56e8e7320d27386240b7ba85c94dcd8cfc2e7d652fc5b3"),
+    },
+}
+
+
+def prior_samples(study):
+    """Map local filename prefixes to independent historical matches in play order."""
+    samples = {"": EXTENSIONS[study]}
+    if study in FINAL_PAIR:
+        samples["second_"] = SECOND_SAMPLE[study]
+    return samples
+
+
+def history_files(study):
+    return {prefix + name: pin for prefix, sample in prior_samples(study).items()
+            for name, pin in (HISTORY if sample in ORIGINAL_PAIR else SECOND_HISTORY)[sample].items()}
+
+
 PREFLOP_RUN = "hunl-p368-offline-preflop-dcfr-20261227"
 V2_RUN = "hunl-p368-range-dcfr-v2-20261227-r2"
 # The migrated objects have different generations from the original training bucket.
@@ -78,6 +120,12 @@ FROZEN = {
     "offline_preflop_evaluate.py": "a9d3692d6742dfeb6ace87d9635a8bb9181b5b196fdc2c48cb3accf6b1e026f5",
     "offline_continuation.py": "da65bd4072562c2f2d79d45931da91c9ee7aa88d84da09ce01c08f35cca72dcb",
 }
+# Final jobs package the exact adapter used before v3 added a new policy path.
+V2_ADAPTER_SHA256 = "8a1efe9324e580ab0dbea6e77cba375913dd906aca638883ddc4d2e7e3a72134"
+FINAL_FROZEN = {**FROZEN, "sweep_slumbot_policy.py": V2_ADAPTER_SHA256}
+if os.environ.get("HUNL_RANGE_DCFR_SLUMBOT") in FINAL_PAIR:
+    FROZEN = FINAL_FROZEN
+
 # Each recovered predictor is self-contained apart from the shared v1 network.
 # Never mix predictors or stage archived gameplay logs.
 MODELS = {
@@ -121,8 +169,14 @@ def design(study):
         confirmation_hands=HANDS, total_hand_cap=HANDS,
         interpretation="Independent private match using " +
             ("frozen Slumbot action calibration." if specialist else "only general opponent modelling."))
-    if study in EXTENSIONS:
-        agent = "specialist" if specialist else "general"
+    agent = "specialist" if specialist else "general"
+    if study in FINAL_PAIR:
+        result.update(confirmation_hands=FINAL_HANDS, total_hand_cap=FINAL_HANDS,
+            historical_pooling=True, reference_slumbot_run=RUNS[parent],
+            reference_slumbot_extension=RUNS[SECOND_SAMPLE[study]],
+            historical_hands=2*HANDS, cumulative_hands=2*HANDS+FINAL_HANDS,
+            interpretation=f"Report 4,000 fresh {agent} hands separately. Pool only the three {agent} samples for a descriptive 20,000-hand result.")
+    elif study in EXTENSIONS:
         result.update(historical_pooling=True, reference_slumbot_run=RUNS[parent],
             historical_hands=HANDS, cumulative_hands=2*HANDS,
             interpretation=f"Primary result on 8,000 fresh {agent} hands. Pool only with the original {agent} match for a descriptive 16,000-hand result.")

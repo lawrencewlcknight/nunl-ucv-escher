@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare both 8,000-hand Slumbot matches. Only --submit starts Google Batch."""
+"""Prepare the original or final pair of private v2 Slumbot matches. Only --submit starts Google Batch."""
 from __future__ import annotations
 
 import argparse
@@ -13,11 +13,11 @@ from launch_range_v2_recovery import submitted
 from hunl_escher import range_v2_slumbot as cfg
 
 
-def bundles(root):
+def bundles(root, *, final=False):
     """Freeze both jobs before the first deal, and reuse unchanged local plans."""
     jobs = []
     manifests = []
-    for study in cfg.ORIGINAL_PAIR:
+    for study in (cfg.FINAL_PAIR if final else cfg.ORIGINAL_PAIR):
         directory = root / ("cloud-" + cfg.RUNS[study])
         plan = (launch.validate_prepared(directory) if directory.exists()
                 else launch.build_bundle(directory, study=study))
@@ -43,7 +43,7 @@ def start(plan):
 
 def submit(jobs):
     """Check both plans and stage all inputs before issuing concurrent Batch requests."""
-    if tuple(plan["study"] for _, plan in jobs) != cfg.ORIGINAL_PAIR:
+    if tuple(plan["study"] for _, plan in jobs) not in (cfg.ORIGINAL_PAIR, cfg.FINAL_PAIR):
         raise ValueError("Expected the general and specialist pair")
     pending = []
     verified_peer = None
@@ -65,10 +65,12 @@ def submit(jobs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--final-4k", action="store_true",
+                        help="Add 4,000 settled hands per agent to the verified 16,000 each")
     parser.add_argument("--submit", action="store_true",
                         help="Submit both matches concurrently or reconnect to existing jobs")
     args = parser.parse_args()
-    jobs = bundles(Path("outputs"))
+    jobs = bundles(Path("outputs"), final=args.final_4k)
     for directory, plan in jobs:
         print("Validated", plan["job_name"], "in", directory, flush=True)
     if args.submit:

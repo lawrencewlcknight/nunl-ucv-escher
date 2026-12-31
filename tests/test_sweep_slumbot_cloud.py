@@ -104,18 +104,21 @@ def test_range_dcfr_worker_stages_model_before_private_play(runtime, monkeypatch
 
 
 @pytest.mark.parametrize("extension", [cloud.config.dcfr.N4D_EXTENSION, cloud.config.v2.GENERAL_EXTENSION,
-                                       cloud.config.v2.SPECIALIST_EXTENSION])
-@pytest.mark.parametrize("fresh, status", [(8000, "COMPLETE"), (8000, "COMPLETE_WITH_DISCARDS"),
-                                            (11, "INCOMPLETE_TIME_LIMIT")])
-def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fresh, status, extension):
+                                       cloud.config.v2.SPECIALIST_EXTENSION, *cloud.config.v2.FINAL_PAIR])
+@pytest.mark.parametrize("status", ["COMPLETE", "COMPLETE_WITH_DISCARDS", "INCOMPLETE_TIME_LIMIT"])
+def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, status, extension):
     from hunl_escher import range_dcfr_followup as v1
     from hunl_escher import sweep_slumbot_analysis as analysis
     v2 = extension in cloud.config.v2.EXTENSIONS
     cfg = cloud.config.v2 if v2 else v1
     reference = cfg.EXTENSIONS[extension] if v2 else "slumbot"
-    prior_count = 8000 if v2 else 4000
-    history = cfg.HISTORY[reference] if v2 else cfg.N4D_HISTORY
+    final = extension in cloud.config.v2.FINAL_PAIR
+    target = 4000 if final else 8000
+    fresh = 11 if status == "INCOMPLETE_TIME_LIMIT" else target
+    history = cfg.history_files(extension) if v2 else cfg.N4D_HISTORY
     code = cfg.FROZEN if v2 else cfg.N4D_SLUMBOT_FILES
+    if final:
+        code = cfg.FINAL_FROZEN
     source = cfg.P368_URI if v2 else "gs://test/source"
     monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", extension)
     uri = v1.ROOT + cfg.RUNS[extension]
@@ -133,7 +136,14 @@ def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fre
             worker_id=i%4, session_hand_id=i//4+1, raw_bb=score))+"\n" for i, score in enumerate(scores))
         return {"report.json": json.dumps(report).encode(), "hand_results.jsonl": hands.encode()}
 
+    prior_count = 8000 if v2 else 4000
     original = cohort(reference, prior_count, "COMPLETE", False)
+    expected = [cfg.RUNS[reference]]
+    if final:
+        second = cfg.SECOND_SAMPLE[extension]
+        original.update({"second_"+name: data for name, data in cohort(second, 8000, "COMPLETE", False).items()})
+        prior_count += 8000
+        expected.append(cfg.RUNS[second])
     for name, data in original.items():
         monkeypatch.setitem(history[name], "size", len(data))
         monkeypatch.setitem(history[name], "sha256", hashlib.sha256(data).hexdigest())
@@ -150,7 +160,7 @@ def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fre
     def benchmark(experiment, output, **kwargs):
         assert kwargs["max_seconds"] == 36 * 3600
         assert kwargs["hard_deadline_unix"] == 100000 - 3600 + 141300 - 900
-        assert cloud.config.experiment_design(kwargs["variant"])["total_hand_cap"] == 8000
+        assert cloud.config.experiment_design(kwargs["variant"])["total_hand_cap"] == target
         output.mkdir()
         for name, data in new.items():
             (output/name).write_bytes(data)
@@ -163,12 +173,13 @@ def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fre
     assert result["status"] == status
     assert result["historical_source_verification"]["reference_run"] == cfg.RUNS[reference]
     pooled = result["cumulative_analysis"]
-    assert pooled["planned_hands"] == prior_count + 8000 and pooled["completed_hands"] == fresh + prior_count
+    assert pooled["planned_hands"] == prior_count + target and pooled["completed_hands"] == fresh + prior_count
+    assert pooled["historical_hands"] == prior_count and pooled["new_hands"] == fresh
     assert pooled["attempts"] == fresh + prior_count + discarded and pooled["unresolved_attempts"] == discarded
     assert pooled["estimate"]["observations"] == [fresh + prior_count] and not pooled["estimate"]["confirmatory"]
     assert pooled["total_winnings_bb"] == -prior_count/2 + json.loads(new["report.json"])["total_winnings_bb"]
-    assert [c["name"] for c in pooled["cohorts"]] == [cfg.RUNS[reference], cfg.RUNS[extension]]
-    assert pooled["status"] == ("COMPLETE" if fresh == 8000 else "INCOMPLETE_EXTENSION")
+    assert [c["name"] for c in pooled["cohorts"]] == expected + [cfg.RUNS[extension]]
+    assert pooled["status"] == ("COMPLETE" if fresh == target else "INCOMPLETE_EXTENSION")
     directory = runtime.workspace / "results/benchmark"
     assert (directory/"report.json").read_bytes() == new["report.json"]
     assert (directory/"cumulative_report.json").is_file()
@@ -184,7 +195,7 @@ def test_n4d_extension_settled_hands_and_pooled_report(runtime, monkeypatch, fre
 
 
 @pytest.mark.parametrize("extension", [cloud.config.dcfr.N4D_EXTENSION, cloud.config.v2.GENERAL_EXTENSION,
-                                       cloud.config.v2.SPECIALIST_EXTENSION])
+                                       cloud.config.v2.SPECIALIST_EXTENSION, *cloud.config.v2.FINAL_PAIR])
 def test_n4d_extension_checks_history_before_play(runtime, monkeypatch, extension):
     from hunl_escher import range_dcfr_followup as cfg
     v2 = extension in cloud.config.v2.EXTENSIONS

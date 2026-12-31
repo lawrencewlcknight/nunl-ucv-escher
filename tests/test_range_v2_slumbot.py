@@ -1,6 +1,10 @@
 """Offline qualification, isolation and submission guards for the two live profiles."""
 import hashlib
 import json
+import os
+import subprocess
+import sys
+import tarfile
 from threading import Barrier
 from types import SimpleNamespace
 
@@ -125,7 +129,7 @@ def test_extension_preserves_agent_and_uses_only_its_own_original_history(
 @pytest.mark.parametrize("study", cfg.RUNS)
 def test_frozen_inputs_and_hand_boundary(study, tmp_path, monkeypatch):
     monkeypatch.setenv("HUNL_RANGE_DCFR_SLUMBOT", study)
-    generic = study in (cfg.GENERAL, cfg.GENERAL_EXTENSION)
+    generic = study in (cfg.GENERAL, cfg.GENERAL_EXTENSION, cfg.GENERAL_FINAL)
     game = load_hunl_game()
     tree = live.Tree(game)
     weights = tree.mask * np.arange(1., 8.)
@@ -186,10 +190,13 @@ def test_private_session_accounting(study, tmp_path, policy, coordinator_preflig
     assert report["experiment"] == cfg.RUNS[study]
     assert report["status"] == "COMPLETE" and report["workers_stopped"]
     assert report["completed_pilot_hands"] == 0 and report["completed_confirmation_hands"] == 8
-    assert report["slumbot_calibration"] == (study in (cfg.SPECIALIST, cfg.SPECIALIST_EXTENSION))
+    assert report["slumbot_calibration"] == (study in (cfg.SPECIALIST, cfg.SPECIALIST_EXTENSION, cfg.SPECIALIST_FINAL))
 
 
-def test_parallel_pair_submission_and_reconnect(jobs, monkeypatch):
+@pytest.mark.parametrize("final", [False, True])
+def test_parallel_pair_submission_and_reconnect(jobs, monkeypatch, tmp_path, final):
+    if final:
+        jobs = pair.bundles(tmp_path, final=True)
     staged, launched = [], []
     commands = [cmd for _, plan in jobs for cmd in plan["commands"][:-1]]
     concurrent = Barrier(2, timeout=5)
@@ -208,7 +215,8 @@ def test_parallel_pair_submission_and_reconnect(jobs, monkeypatch):
     monkeypatch.setattr(launch, "check_submission", lambda plan, verified_peer: None)
     pair.submit(jobs)
     pair.submit(jobs)
-    assert sorted(launched) == sorted(cfg.RUNS[s] for s in (cfg.GENERAL, cfg.SPECIALIST))
+    expected = cfg.FINAL_PAIR if final else cfg.ORIGINAL_PAIR
+    assert sorted(launched) == sorted(cfg.RUNS[s] for s in expected)
     assert sorted(staged) == sorted(commands)
 
 
@@ -224,15 +232,18 @@ def test_no_launch_when_either_stage_fails(jobs, monkeypatch):
         pair.submit(jobs)
 
 
-@pytest.mark.parametrize("existing", cfg.ORIGINAL_PAIR)
-def test_only_verified_counterpart_can_overlap(jobs, existing, monkeypatch):
+@pytest.mark.parametrize("existing", [*cfg.ORIGINAL_PAIR, *cfg.FINAL_PAIR])
+def test_only_verified_counterpart_can_overlap(jobs, existing, monkeypatch, tmp_path):
+    if existing in cfg.FINAL_PAIR:
+        jobs = pair.bundles(tmp_path, final=True)
     peer = cfg.RUNS[existing]
     pending = next(plan for _, plan in jobs if plan["study"] != existing)
     monkeypatch.setattr(launch.archive, "verify_bucket_location", lambda plan: None)
     monkeypatch.setattr(launch.base, "verify_remote_manifest", lambda plan: None)
     monkeypatch.setattr(launch.base, "verify_empty_prefix", lambda plan: None)
     active = [dict(name="jobs/"+peer, status={"state":"RUNNING"})]
-    pins = {v["uri"]+"#"+v["generation"]: v for v in pending["reference_inputs"].values()}
+    pins = {v["uri"]+"#"+v["generation"]: v for group in ("reference_inputs", "historical_objects")
+            for v in pending.get(group, {}).values()}
     for name, obj in pending["source_objects"].items():
         pins[pending["source_uri"]+"/"+name+"#"+obj["generation"]] = dict(
             generation=obj["generation"], size=obj["bytes"])
@@ -339,3 +350,50 @@ def test_worker_uses_staged_copy_and_fresh_samples(study, tmp_path, monkeypatch)
     assert result["source_verification"]["staging_source_uri"] == cfg.P368_URI
     assert result["benchmark"]["completed_confirmation_hands"] == 8000
     assert "cumulative_analysis" not in result
+
+def test_final_pair_frozen_runtime_and_history(jobs, tmp_path):
+    final = pair.bundles(tmp_path, final=True)
+    assert final == pair.bundles(tmp_path, final=True)
+    with pytest.raises(ValueError, match="pair"):
+        pair.submit([jobs[0], final[1]])
+    streams = {seed for s in (*cfg.ORIGINAL_PAIR, cfg.GENERAL_EXTENSION, cfg.SPECIALIST_EXTENSION)
+               for seed in cfg.design(s)["worker_seeds"]}
+    streams.update(range(cfg.v3.SEED, cfg.v3.SEED+4))
+    for (directory, plan), (_, original) in zip(final, jobs):
+        profile = plan["study"]
+        design = plan["evaluation_design"]
+        assert plan["total_hands"] == design["total_hand_cap"] == design["confirmation_hands"] == 4000
+        assert design["historical_hands"] == 16000
+        assert plan["cumulative_hands"] == design["cumulative_hands"] == 20000
+        assert not plan["training"] and plan["pilot_hands"] == 0 and plan["private_slumbot_session"]
+        assert not streams.intersection(design["worker_seeds"])
+        streams.update(design["worker_seeds"])
+        for field in ("source_objects", "source_uri", "reference_inputs", "machine", "task_max_seconds",
+                      "workers", "native_threads_per_worker", "project", "region", "output_bucket"):
+            assert plan[field] == original[field]
+        assert design["slumbot_calibration"] == (profile == cfg.SPECIALIST_FINAL)
+        assert design["calibration_scale"] == float(profile == cfg.SPECIALIST_FINAL)
+        assert plan["historical_objects"].keys() == {
+            "report.json", "hand_results.jsonl", "second_report.json", "second_hand_results.jsonl"}
+        for name, pin in plan["historical_objects"].items():
+            parent = original["job_name"] if not name.startswith("second_") else cfg.RUNS[cfg.SECOND_SAMPLE[profile]]
+            assert pin["uri"] == cfg.v1.ROOT + parent + "/benchmark/" + name.removeprefix("second_")
+            assert ["gcloud", "storage", "cp", "--if-generation-match=0", pin["uri"]+"#"+pin["generation"],
+                    plan["uri"] + "/inputs/history/" + name] in plan["commands"]
+        with pytest.raises(ValueError):
+            launch.validate_plan(dict(plan, historical_objects=cfg.HISTORY[original["study"]]))
+        with pytest.raises(ValueError):
+            launch.validate_plan(dict(plan, total_hands=8000))
+        # Execute the same module imports as a fresh VM, including the pre-v3 adapter pin.
+        root = directory/"unpacked"
+        with tarfile.open(directory/"source.tar.gz") as bundle:
+            bundle.extractall(root, filter="data")
+        check = """
+from hunl_escher import sweep_slumbot_config as config
+import json
+config.verify_tested_sources("range_dcfr")
+print(json.dumps(config.experiment_design("range_dcfr")))
+"""
+        result = subprocess.check_output([sys.executable, "-S", "-c", check], cwd=root,
+            env=dict(os.environ, HUNL_RANGE_DCFR_SLUMBOT=profile, PYTHONPATH=""))
+        assert json.loads(result) == design

@@ -68,7 +68,7 @@ def download_history(root, output_uri, *, dcfr_extension=None):
     if dcfr_extension in config.v2.EXTENSIONS:
         parent = config.v2.EXTENSIONS[dcfr_extension]
         reference_run = config.v2.RUNS[parent]
-        pins = config.v2.HISTORY[parent]
+        pins = config.v2.history_files(dcfr_extension)
     elif dcfr_extension == config.dcfr.N4D_EXTENSION:
         reference_run = config.dcfr.RUNS["slumbot"]
         pins = config.dcfr.N4D_HISTORY
