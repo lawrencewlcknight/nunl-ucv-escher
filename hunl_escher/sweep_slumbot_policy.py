@@ -26,6 +26,14 @@ def dcfr_inputs(game, checkpoint):
     study = dcfr_study()
     if study in v2.RUNS:
         from .range_v2_slumbot_policy import OfflineRangeV2Policy, load_inputs
+        if study == v2.v3.PROFILE:
+            from .range_v3_model import Ensemble
+            from .range_v3_policy import RangeV3Policy
+            path = Path(checkpoint).with_name("v3.npz")
+            v2.verify_file(path, v2.pins(study)["v3.npz"])
+            inputs = load_inputs(game, checkpoint, v2.GENERAL)
+            inputs["ensemble"] = Ensemble.load(path)
+            return RangeV3Policy, inputs
         return OfflineRangeV2Policy, load_inputs(game, checkpoint, study)
     from .range_dcfr_followup import load_predictor
     from .range_dcfr_search import RangeDCFRPolicy
@@ -79,6 +87,8 @@ class SweepSearchAgent(AdvancedSearchAgent):
                 applied = after.get(f'street_{view.street}_searched', 0) > before.get(f'street_{view.street}_searched', 0)
                 mixture = (after.get('late_mixture_sum', 0.) - before.get('late_mixture_sum', 0.)) if applied else 0.
                 if self.variant == 'range_dcfr':
+                    if hasattr(self.policy, "v3_record"):
+                        record = dict(record, range_v3=self.policy.v3_record)
                     record = dict(record, turn_solver=native.get('solver') if view.street == 2 else None,
                         range_updates={key: after.get(key, 0) - before.get(key, 0) for key in
                             ('learned_updates', 'unsupported_updates', 'opponent_off_menu_likelihood_events',

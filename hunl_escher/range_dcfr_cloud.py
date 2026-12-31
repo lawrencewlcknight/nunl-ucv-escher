@@ -70,7 +70,7 @@ def _worker(pipe, cpus, checkpoint, stage, assets, deadline):
 
 
 def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, first_id=0, worker=None,
-             single_cpu_workers=False, indices=None):
+             single_cpu_workers=False, indices=None, teams_count=2):
     from .combined_affinity import allocate_cpu_sets
     from .sweep_weight_evaluate import _stop
     context = mp.get_context("spawn")
@@ -82,7 +82,7 @@ def parallel(stage, count, checkpoint, assets, deadline, consume, report, *, fir
     report["workers_stopped"] = False
     cursor = 0
     try:
-        teams = allocate_cpu_sets(2, 12)
+        teams = allocate_cpu_sets(teams_count, 12)
         if single_cpu_workers:
             teams = [[cpu] for team in teams for cpu in team]
         if count < len(teams):

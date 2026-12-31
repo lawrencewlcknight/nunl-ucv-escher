@@ -305,6 +305,10 @@ def verify_archive(path, study="screen"):
                 if (name == "range_v2_slumbot_policy.py" and study != live_v2.SPECIALIST_EXTENSION
                         and actual == live_v2.LEGACY_LOADER_SHA256):
                     continue
+                # Prepared v2 bundles from before the opt-in v3 adapter.
+                if (name == "sweep_slumbot_policy.py" and study in live_v2.MODELS and
+                        actual == "8a1efe9324e580ab0dbea6e77cba375913dd906aca638883ddc4d2e7e3a72134"):
+                    continue
                 if actual != digest:
                     raise ValueError("Frozen range/DCFR source mismatch: " + name)
 

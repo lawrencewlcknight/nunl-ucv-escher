@@ -5,9 +5,11 @@ Keep this module stdlib-only for local preparation and submission.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 from . import range_dcfr_followup as v1
+from . import range_v3_profile as v3
 
 GENERAL = "slumbot-v2-general"
 SPECIALIST = "slumbot-v2-specialist"
@@ -23,6 +25,11 @@ RUNS = {
 }
 SEEDS = {GENERAL: 36829101, SPECIALIST: 36829201, GENERAL_EXTENSION: 36830101,
          SPECIALIST_EXTENSION: 36830201}
+# The live coordinator and spawned workers receive the qualified checkpoint
+# together. Legacy v2 launchers never enumerate v3 as a standalone profile.
+if os.environ.get("HUNL_RANGE_DCFR_SLUMBOT") == v3.PROFILE:
+    RUNS[v3.PROFILE] = v3.MATCH
+    SEEDS[v3.PROFILE] = v3.SEED
 HANDS = 8000
 # Hash each original launch.json evaluation_design using canonical JSON.
 ORIGINAL_DESIGN_SHA256 = {
@@ -61,7 +68,7 @@ P368_OBJECTS = {
 LEGACY_LOADER_SHA256 = "02234dedc5be9d0f231339853f3dc253d7c09facd289b074458386b504ade41f"
 FROZEN = {
     "range_v2_slumbot_policy.py": "675582c2c2c9e43d5db6a8a86999c3ccfbb40a6c9d2c42ee6620dc26bbd1078e",
-    "sweep_slumbot_policy.py": "8a1efe9324e580ab0dbea6e77cba375913dd906aca638883ddc4d2e7e3a72134",
+    "sweep_slumbot_policy.py": "93ae0a76e14c4e5e03e153350ea3b468a3e582b5343b7f36b3975b576b1e5f28",
     "sweep_slumbot_preflight.py": "b8b2ad77b4bc2055b35ccbe2823c5354ad4817249b97a0bdd8fe0a83d80642f2",
     "sweep_slumbot_config.py": "4be67b3961f54ce52b73cca0f6cdd904bdf84a4dc0c1d3f304140c68a0503928",
     **{name: v1.N4D_SLUMBOT_FILES[name] for name in
@@ -83,6 +90,8 @@ MODELS.update({extension: MODELS[parent] for extension, parent in EXTENSIONS.ite
 
 
 def pins(study):
+    if study == v3.PROFILE:
+        return {**pins(GENERAL), "v3.npz": v3.model_pin(os.environ["HUNL_V3_MODEL_PIN"])}
     name, generation, size, digest = MODELS[study]
     return {
         **v1.pins("slumbot"),
@@ -95,6 +104,8 @@ def pins(study):
 
 
 def design(study):
+    if study == v3.PROFILE:
+        return v3.match_design(design(GENERAL), pins(study)["v3.npz"])
     parent = EXTENSIONS.get(study, study)
     specialist = parent == SPECIALIST
     result = v1.design("slumbot")
