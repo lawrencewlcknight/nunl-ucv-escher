@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare locally by default. --start submits training, waits, then submits a qualified match."""
+"""Prepare locally by default. --start hands off the qualified match to Google Batch."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import time
 
 import launch_range_dcfr_search as common
 from hunl_escher import range_v3_cloud as train
@@ -25,7 +24,7 @@ def contract(pin=None):
     plan.update(job_name=name, experiment=name, uri=v2.v1.ROOT+name, runtime_revision=4)
     if pin:
         record = profile.model_pin(pin)
-        plan.update(study=profile.PROFILE, model_pin=pin,
+        plan.update(study=profile.PROFILE, model_pin=pin, automatic_launch=True,
                     evaluation_design=profile.match_design(plan["evaluation_design"], record))
         plan["reference_inputs"]["v3.npz"] = record
     else:
@@ -156,23 +155,6 @@ def start(plan):
     return "SUBMITTED"
 
 
-def wait(plan, current):
-    while current != "SUCCEEDED":
-        if current not in ("SUBMITTED", "QUEUED", "SCHEDULED", "RUNNING"):
-            raise RuntimeError(f"Training {current}. No Slumbot submission.")
-        time.sleep(180)
-        try:
-            row = remote("batch", "jobs", "describe", plan["job_name"], "--project",
-                         plan["project"], "--location", plan["region"], "--format=json")
-        except (subprocess.SubprocessError, json.JSONDecodeError):
-            print("Training state unavailable. Retrying the read in three minutes.", flush=True)
-            continue
-        new = row["status"]["state"]
-        if new != current:
-            print(plan["job_name"], new, flush=True)
-        current = new
-
-
 def qualified_pin(plan):
     report = remote("storage", "cat", plan["uri"]+"/report.json")
     n = report.get("selected_checkpoint")
@@ -197,19 +179,21 @@ def qualified_pin(plan):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--start", action="store_true", help="Submit or reattach, then launch after validation")
+    group.add_argument("--start", action="store_true", help="Start or reattach training and arm cloud handoff")
+    group.add_argument("--attach", action="store_true", help="Arm cloud handoff for existing training only")
     group.add_argument("--train-only", action="store_true", help="Submit training and exit")
     args = parser.parse_args()
     root = ROOT/"outputs"
     plan = prepare(root)
     print(plan["job_name"], plan["machine"], plan["uri"], flush=True)
-    if not (args.start or args.train_only):
+    if not (args.start or args.train_only or args.attach):
         print("Prepared locally. No cloud changes.")
         return
-    current = start(plan)
-    if args.start:
-        wait(plan, current)
-        start(prepare(root, qualified_pin(plan)))
+    if not args.attach:
+        start(plan)
+    if not args.train_only:
+        from range_v3_handoff import attach
+        attach(plan)
 
 
 if __name__ == "__main__":

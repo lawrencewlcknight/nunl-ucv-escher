@@ -7,24 +7,38 @@ Run from the HUNL repository using a Google Cloud CLI account with access to
 python3 -S tools/launch_range_v3.py --start
 ```
 
-The launcher submits training, checks its state every three minutes and submits
-the private match after qualification. Leave the terminal running until it
-prints the match submission. If disconnected, repeat the command in the same
-checkout with the same outputs directories. It checks job identity and the
-archived plan before reattaching. It never retries failed jobs automatically.
+The launcher submits training and attaches a one-off Google Batch controller.
+After both submissions the terminal can close and the laptop can be offline.
+The controller checks the training job every three minutes. It submits the
+private match only after Batch reports success and the selected checkpoint
+passes qualification. A failed job or rejected model stops the workflow.
+The controller uses a separately billed `e2-small` while waiting and exits
+after submission. It does not reserve a scoring VM during training.
 
-Omit the flag for offline preparation. Use `--train-only` to submit training
-and exit, then `--start` to handle the remaining steps. Both stages use the
-same archive of committed source. Keep the local launch directories.
+Use `--attach` in the original checkout to add the controller to existing
+training without starting training. Repeating this command checks for an
+existing match or controller. The controller verifies the training job UID,
+plan, source archive and checkpoint metadata. The match uses the same source
+archive and checks the model digest. No failed jobs are automatically retried.
+Omit the flag for offline preparation or use `--train-only` to skip the handoff.
+
+Read the latest controller status, refreshed every 30 minutes while waiting,
+with the following command. Check Batch for the current state of each job.
+
+```bash
+gcloud storage cat gs://praxis-citron-391817-fhp-escher-results/hunl/hunl-p368-range-dcfr-v3-20261231-handoff/status.json
+gcloud batch jobs list --project praxis-citron-391817 --location us-central1 --filter='name:hunl-p368-range-dcfr-v3'
+```
 
 | Batch job | Purpose | Hard task limit |
 | --- | --- | --- |
 | `hunl-p368-range-dcfr-v3-20261231` | Teacher generation, fitting and qualification | 64 h |
+| `hunl-p368-range-dcfr-v3-20261231-handoff` | Wait, verify and submit once | 72 h |
 | `hunl-p368-range-dcfr-v3-slumbot-20261231` | 8,000 fresh settled hands | 39 h 15 min including up to 36 h of play |
 
-Each stage uses one standard `n4d-custom-48-32768` in `us-central1`, with
+Training and scoring each use one standard `n4d-custom-48-32768` in `us-central1`, with
 four disjoint 12-vCPU worker teams, 32 GiB physical RAM and 28 GiB requested
-by Batch. Only one stage runs at a time. The launcher verifies regional
+by Batch. These two stages run sequentially. The launcher verifies regional
 `europe-west1` storage under
 `gs://praxis-citron-391817-fhp-escher-results/hunl/<job-name>/`.
 
